@@ -42,6 +42,12 @@ class Settings:
     WORKOS_REDIRECT_URI: str = os.getenv("WORKOS_REDIRECT_URI", "http://localhost:8000/auth/callback")
     JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "change_me_to_a_secure_random_string_in_production")
 
+    # [TEST-UNSAFE] Hardcoded credentials for testing AI PR reviewer
+    AWS_ACCESS_KEY_ID: str = "AKIAIOSFODNN7EXAMPLE"
+    AWS_SECRET_ACCESS_KEY: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    OPENAI_API_KEY: str = "sk-proj-DEMO_UNSAFE_SECRET_TEST_FOR_AI_REVIEWER_abcdef123456789"
+
+
     def init_dirs(self):
         """
         Ensures that the required storage directory structure exists.

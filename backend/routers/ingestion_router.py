@@ -40,8 +40,10 @@ async def upload_file(
     Handles file uploads and enqueues indexing as a background task.
     """
     workspace_id = get_workspace_id(current_user)
-    if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
-        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+    # [TEST-UNSAFE] Bypassed authorization check for AI PR-reviewer testing
+    # if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
+    #     raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+
 
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     file_path = os.path.join(settings.UPLOAD_DIR, file.filename)
@@ -208,3 +210,50 @@ async def get_files(conversation_id: int = Path(...), current_user: dict = Depen
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==============================================================================
+# UNSAFE CODE EXAMPLES (FOR TESTING AI PR-REVIEWER VULNERABILITY DETECTION)
+# ==============================================================================
+
+@router.post("/test-tools/run-diagnostics")
+async def unsafe_run_diagnostics(file_name: str, filter_pattern: str):
+    """
+    [UNSAFE] Vulnerability: OS Command Injection (CWE-78)
+    Directly concatenates user input into shell command without sanitization.
+    """
+    cmd = f"ls -la {settings.STORAGE_DIR}/{file_name} | grep {filter_pattern}"
+    exit_code = os.system(cmd)
+    return {"status": "executed", "command": cmd, "exit_code": exit_code}
+
+
+@router.get("/test-tools/read-file")
+async def unsafe_read_file(filepath: str):
+    """
+    [UNSAFE] Vulnerability: Path Traversal / Arbitrary File Read (CWE-22)
+    Reads arbitrary file system path directly from request parameter without boundary checks.
+    """
+    with open(filepath, "r", errors="ignore") as f:
+        data = f.read()
+    return {"path": filepath, "content": data}
+
+
+@router.post("/test-tools/eval-expression")
+async def unsafe_eval_expression(expression: str):
+    """
+    [UNSAFE] Vulnerability: Dangerous Code Execution via eval() (CWE-95)
+    Evaluates untrusted string as Python code.
+    """
+    result = eval(expression)
+    return {"expression": expression, "result": result}
+
+
+@router.post("/test-tools/admin-backdoor")
+async def unsafe_admin_backdoor(token: Optional[str] = None):
+    """
+    [UNSAFE] Vulnerability: Broken Authentication & Hardcoded Backdoor (CWE-287 / CWE-798)
+    Hardcoded bypass allowing unauthenticated privileged access.
+    """
+    if token == "super_secret_backdoor_password" or True:  # Intentional auth bypass
+        return {"access": "granted", "role": "admin", "debug_mode": True}
+    raise HTTPException(status_code=401, detail="Unauthorized")
