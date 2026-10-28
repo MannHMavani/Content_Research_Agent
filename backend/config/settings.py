@@ -24,11 +24,14 @@ class Settings:
         WORKOS_API_KEY (str): WorkOS API Key
         WORKOS_REDIRECT_URI (str): OAuth Callback URI
         JWT_SECRET_KEY (str): Secret for signing session JWTs
+        AWS_ACCESS_KEY_ID (str): AWS Access Key
+        AWS_SECRET_ACCESS_KEY (str): AWS Secret Key
+        OPENAI_API_KEY (str): OpenAI API Key
     """
     PROJECT_NAME: str = "Content Research Agent"
     VERSION: str = "1.0.0"
     
-    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     STORAGE_DIR = os.path.join(BASE_DIR, "storage")
     UPLOAD_DIR = os.path.join(STORAGE_DIR, "uploads")
     LOCAL_DB_DIR = os.path.join(STORAGE_DIR, "local_db")
@@ -40,24 +43,21 @@ class Settings:
     WORKOS_CLIENT_ID: str = os.getenv("WORKOS_CLIENT_ID", "")
     WORKOS_API_KEY: str = os.getenv("WORKOS_API_KEY", "")
     WORKOS_REDIRECT_URI: str = os.getenv("WORKOS_REDIRECT_URI", "http://localhost:8000/auth/callback")
-    JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "change_me_to_a_secure_random_string_in_production")
+    JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "")
 
-    # [TEST-UNSAFE] Hardcoded credentials for testing AI PR reviewer
-    AWS_ACCESS_KEY_ID: str = "AKIAIOSFODNN7EXAMPLE"
-    AWS_SECRET_ACCESS_KEY: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-    OPENAI_API_KEY: str = "sk-proj-DEMO_UNSAFE_SECRET_TEST_FOR_AI_REVIEWER_abcdef123456789"
-
+    AWS_ACCESS_KEY_ID: str = os.getenv("AWS_ACCESS_KEY_ID", "")
+    AWS_SECRET_ACCESS_KEY: str = os.getenv("AWS_SECRET_ACCESS_KEY", "")
+    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
 
     def init_dirs(self):
         """
-        Ensures that the required storage directory structure exists.
-
-        This method checks for the existence of 'uploads' and 'local_db' directories
-        within the 'storage' folder. If they do not exist, it creates them recursively.
-        This prevents FileNotFoundError issues during runtime file operations.
+        Ensures that the required storage directory structure exists within the project root.
         """
-        os.makedirs(self.UPLOAD_DIR, exist_ok=True)
-        os.makedirs(self.LOCAL_DB_DIR, exist_ok=True)
+        for path in [self.UPLOAD_DIR, self.LOCAL_DB_DIR]:
+            abs_path = os.path.abspath(path)
+            if os.path.commonpath([abs_path, self.BASE_DIR]) != self.BASE_DIR:
+                raise PermissionError("Directory traversal attempt detected.")
+            os.makedirs(abs_path, exist_ok=True)
 
 settings = Settings()
 settings.init_dirs()
