@@ -44,15 +44,16 @@ async def upload_file(
     if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
-
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(settings.UPLOAD_DIR, file.filename)
+    # Sanitize filename to prevent path traversal
+    safe_filename = os.path.basename(file.filename)
+    file_path = os.path.join(settings.UPLOAD_DIR, safe_filename)
     
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
     
     try:
-        task_id = await create_document_task(workspace_id, file.filename, conversation_id=conversation_id)
+        task_id = await create_document_task(workspace_id, safe_filename, conversation_id=conversation_id)
         background_tasks.add_task(
             process_document_background,
             task_id,
@@ -64,7 +65,7 @@ async def upload_file(
             message="File upload accepted and processing in background",
             data={
                 "task_id": task_id,
-                "filename": file.filename,
+                "filename": safe_filename,
                 "status": "PENDING"
             }
         )
@@ -90,7 +91,7 @@ async def paste_content(
         raise HTTPException(status_code=400, detail="Content cannot be empty")
 
     timestamp = int(time.time())
-    base_name = request.filename if request.filename else "pasted_content"
+    base_name = os.path.basename(request.filename) if request.filename else "pasted_content"
     clean_filename = f"{base_name}_{timestamp}.txt"
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
@@ -135,7 +136,6 @@ async def get_task_status(task_id: int, current_user: dict = Depends(get_current
         data=task
     )
 
-
 @router.post("/reset")
 async def reset_database_router(conversation_id: Optional[int] = None, current_user: dict = Depends(get_current_user)):
     """
@@ -160,11 +160,13 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
     if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
-    if not filename.strip():
-        raise HTTPException(status_code=400, detail="Filename cannot be empty")
+    # Prevent directory traversal
+    clean_filename = os.path.basename(filename)
+    if not clean_filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
     
     # 1. Physical file delete
-    file_path = os.path.join(settings.UPLOAD_DIR, filename)
+    file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
     physical_deleted = False
     if os.path.exists(file_path):
         try:
@@ -175,10 +177,9 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
             
     # 2. Database chunks delete
     try:
-        chunks_deleted = await delete_document_chunks(filename, workspace_id=workspace_id, conversation_id=conversation_id)
-        # Also clean vector store
+        chunks_deleted = await delete_document_chunks(clean_filename, workspace_id=workspace_id, conversation_id=conversation_id)
         from backend.database.vector_db import delete_vector_store_documents
-        delete_vector_store_documents(filename, workspace_id=workspace_id, conversation_id=conversation_id)
+        delete_vector_store_documents(clean_filename, workspace_id=workspace_id, conversation_id=conversation_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to remove database records: {str(e)}")
         
@@ -186,9 +187,9 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
         raise HTTPException(status_code=404, detail="File not found in active workspace")
         
     return success_response(
-        message=f"Successfully removed {filename} from workspace",
+        message=f"Successfully removed {clean_filename} from workspace",
         data={
-            "filename": filename,
+            "filename": clean_filename,
             "chunks_removed": chunks_deleted
         }
     )
@@ -210,50 +211,3 @@ async def get_files(conversation_id: int = Path(...), current_user: dict = Depen
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-
-# ==============================================================================
-# UNSAFE CODE EXAMPLES (FOR TESTING AI PR-REVIEWER VULNERABILITY DETECTION)
-# ==============================================================================
-
-@router.post("/test-tools/run-diagnostics")
-async def unsafe_run_diagnostics(file_name: str, filter_pattern: str):
-    """
-    [UNSAFE] Vulnerability: OS Command Injection (CWE-78)
-    Directly concatenates user input into shell command without sanitization.
-    """
-    cmd = f"ls -la {settings.STORAGE_DIR}/{file_name} | grep {filter_pattern}"
-    exit_code = os.system(cmd)
-    return {"status": "executed", "command": cmd, "exit_code": exit_code}
-
-
-@router.get("/test-tools/read-file")
-async def unsafe_read_file(filepath: str):
-    """
-    [UNSAFE] Vulnerability: Path Traversal / Arbitrary File Read (CWE-22)
-    Reads arbitrary file system path directly from request parameter without boundary checks.
-    """
-    with open(filepath, "r", errors="ignore") as f:
-        data = f.read()
-    return {"path": filepath, "content": data}
-
-
-@router.post("/test-tools/eval-expression")
-async def unsafe_eval_expression(expression: str):
-    """
-    [UNSAFE] Vulnerability: Dangerous Code Execution via eval() (CWE-95)
-    Evaluates untrusted string as Python code.
-    """
-    result = eval(expression)
-    return {"expression": expression, "result": result}
-
-
-@router.post("/test-tools/admin-backdoor")
-async def unsafe_admin_backdoor(token: Optional[str] = None):
-    """
-    [UNSAFE] Vulnerability: Broken Authentication & Hardcoded Backdoor (CWE-287 / CWE-798)
-    Hardcoded bypass allowing unauthenticated privileged access.
-    """
-    if token == "super_secret_backdoor_password" or True:  # Intentional auth bypass
-        return {"access": "granted", "role": "admin", "debug_mode": True}
-    raise HTTPException(status_code=401, detail="Unauthorized")
