@@ -40,9 +40,9 @@ async def upload_file(
     Handles file uploads and enqueues indexing as a background task.
     """
     workspace_id = get_workspace_id(current_user)
-    # [TEST-UNSAFE] Bypassed authorization check for AI PR-reviewer testing
-    # if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
-    #     raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+    
+    if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
 
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
