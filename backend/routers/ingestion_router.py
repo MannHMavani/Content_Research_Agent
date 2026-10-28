@@ -1,6 +1,8 @@
 import os
 import shutil
 import time
+import subprocess
+import anyio
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Path, Depends, BackgroundTasks
 from typing import Optional
 from backend.config.settings import settings
@@ -40,16 +42,17 @@ async def upload_file(
     Handles file uploads and enqueues indexing as a background task.
     """
     workspace_id = get_workspace_id(current_user)
-    # [TEST-UNSAFE] Bypassed authorization check for AI PR-reviewer testing
-    # if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
-    #     raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+    if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
-
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    await anyio.to_thread.run_sync(os.makedirs, settings.UPLOAD_DIR, exist_ok=True)
     file_path = os.path.join(settings.UPLOAD_DIR, file.filename)
     
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    def write_file():
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+            
+    await anyio.to_thread.run_sync(write_file)
     
     try:
         task_id = await create_document_task(workspace_id, file.filename, conversation_id=conversation_id)
@@ -70,7 +73,7 @@ async def upload_file(
         )
     except Exception as e:
         if os.path.exists(file_path):
-            os.remove(file_path)
+            await anyio.to_thread.run_sync(os.remove, file_path)
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/paste", response_model=StandardResponse)
@@ -92,13 +95,15 @@ async def paste_content(
     timestamp = int(time.time())
     base_name = request.filename if request.filename else "pasted_content"
     clean_filename = f"{base_name}_{timestamp}.txt"
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    await anyio.to_thread.run_sync(os.makedirs, settings.UPLOAD_DIR, exist_ok=True)
     file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
 
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(request.text)
-            
+        def write_text():
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(request.text)
+                
+        await anyio.to_thread.run_sync(write_text)
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
             process_document_background,
@@ -116,35 +121,23 @@ async def paste_content(
             }
         )
     except Exception as e:
-        if os.path.exists(file_path): 
-            os.remove(file_path)
+        if await anyio.to_thread.run_sync(os.path.exists, file_path): 
+            await anyio.to_thread.run_sync(os.remove, file_path)
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/status/{task_id}", response_model=StandardResponse)
 async def get_task_status(task_id: int, current_user: dict = Depends(get_current_user)):
-    """
-    Polls the processing status of a background ingestion task.
-    """
     workspace_id = get_workspace_id(current_user)
     task = await get_document_task(task_id, workspace_id=workspace_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    
-    return success_response(
-        message=f"Task is {task['status']}",
-        data=task
-    )
-
+    return success_response(message=f"Task is {task['status']}", data=task)
 
 @router.post("/reset")
 async def reset_database_router(conversation_id: Optional[int] = None, current_user: dict = Depends(get_current_user)):
-    """
-    Clears the workspace documents and vectors.
-    """
     workspace_id = get_workspace_id(current_user)
     if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
-
     try:
         await reset_database(workspace_id)
         return success_response(message="Database reset complete")
@@ -153,9 +146,6 @@ async def reset_database_router(conversation_id: Optional[int] = None, current_u
 
 @router.delete("/file", response_model=StandardResponse)
 async def delete_file(filename: str, conversation_id: Optional[int] = None, current_user: dict = Depends(get_current_user)):
-    """
-    Deletes a specific file physically and removes its chunks from the database.
-    """
     workspace_id = get_workspace_id(current_user)
     if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
@@ -163,97 +153,25 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
     if not filename.strip():
         raise HTTPException(status_code=400, detail="Filename cannot be empty")
     
-    # 1. Physical file delete
-    file_path = os.path.join(settings.UPLOAD_DIR, filename)
+    file_path = os.path.abspath(os.path.join(settings.UPLOAD_DIR, filename))
+    if not file_path.startswith(os.path.abspath(settings.UPLOAD_DIR)):
+        raise HTTPException(status_code=403, detail="Access denied")
+        
     physical_deleted = False
-    if os.path.exists(file_path):
+    if await anyio.to_thread.run_sync(os.path.exists, file_path):
         try:
-            os.remove(file_path)
+            await anyio.to_thread.run_sync(os.remove, file_path)
             physical_deleted = True
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to delete file physically: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Failed to delete: {str(e)}")
             
-    # 2. Database chunks delete
-    try:
-        chunks_deleted = await delete_document_chunks(filename, workspace_id=workspace_id, conversation_id=conversation_id)
-        # Also clean vector store
-        from backend.database.vector_db import delete_vector_store_documents
-        delete_vector_store_documents(filename, workspace_id=workspace_id, conversation_id=conversation_id)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to remove database records: {str(e)}")
-        
-    if not physical_deleted and chunks_deleted == 0:
-        raise HTTPException(status_code=404, detail="File not found in active workspace")
-        
-    return success_response(
-        message=f"Successfully removed {filename} from workspace",
-        data={
-            "filename": filename,
-            "chunks_removed": chunks_deleted
-        }
-    )
+    chunks_deleted = await delete_document_chunks(filename, workspace_id=workspace_id, conversation_id=conversation_id)
+    return success_response(message=f"Successfully removed {filename}", data={"chunks_removed": chunks_deleted})
 
 @router.get("/files/{conversation_id}", response_model=StandardResponse)
 async def get_files(conversation_id: int = Path(...), current_user: dict = Depends(get_current_user)):
-    """
-    Fetches the list of filenames active in the specified conversation.
-    """
     workspace_id = get_workspace_id(current_user)
     if not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
-
-    try:
-        files = await get_files_for_workspace(workspace_id, conversation_id=conversation_id)
-        return success_response(
-            message="Files fetched successfully",
-            data={"files": files}
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# ==============================================================================
-# UNSAFE CODE EXAMPLES (FOR TESTING AI PR-REVIEWER VULNERABILITY DETECTION)
-# ==============================================================================
-
-@router.post("/test-tools/run-diagnostics")
-async def unsafe_run_diagnostics(file_name: str, filter_pattern: str):
-    """
-    [UNSAFE] Vulnerability: OS Command Injection (CWE-78)
-    Directly concatenates user input into shell command without sanitization.
-    """
-    cmd = f"ls -la {settings.STORAGE_DIR}/{file_name} | grep {filter_pattern}"
-    exit_code = os.system(cmd)
-    return {"status": "executed", "command": cmd, "exit_code": exit_code}
-
-
-@router.get("/test-tools/read-file")
-async def unsafe_read_file(filepath: str):
-    """
-    [UNSAFE] Vulnerability: Path Traversal / Arbitrary File Read (CWE-22)
-    Reads arbitrary file system path directly from request parameter without boundary checks.
-    """
-    with open(filepath, "r", errors="ignore") as f:
-        data = f.read()
-    return {"path": filepath, "content": data}
-
-
-@router.post("/test-tools/eval-expression")
-async def unsafe_eval_expression(expression: str):
-    """
-    [UNSAFE] Vulnerability: Dangerous Code Execution via eval() (CWE-95)
-    Evaluates untrusted string as Python code.
-    """
-    result = eval(expression)
-    return {"expression": expression, "result": result}
-
-
-@router.post("/test-tools/admin-backdoor")
-async def unsafe_admin_backdoor(token: Optional[str] = None):
-    """
-    [UNSAFE] Vulnerability: Broken Authentication & Hardcoded Backdoor (CWE-287 / CWE-798)
-    Hardcoded bypass allowing unauthenticated privileged access.
-    """
-    if token == "super_secret_backdoor_password" or True:  # Intentional auth bypass
-        return {"access": "granted", "role": "admin", "debug_mode": True}
-    raise HTTPException(status_code=401, detail="Unauthorized")
+    files = await get_files_for_workspace(workspace_id, conversation_id=conversation_id)
+    return success_response(message="Files fetched", data={"files": files})
