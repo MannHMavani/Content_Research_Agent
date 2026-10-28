@@ -24,6 +24,9 @@ class Settings:
         WORKOS_API_KEY (str): WorkOS API Key
         WORKOS_REDIRECT_URI (str): OAuth Callback URI
         JWT_SECRET_KEY (str): Secret for signing session JWTs
+        AWS_ACCESS_KEY_ID (str): AWS Access Key
+        AWS_SECRET_ACCESS_KEY (str): AWS Secret Key
+        OPENAI_API_KEY (str): OpenAI API Key
     """
     PROJECT_NAME: str = "Content Research Agent"
     VERSION: str = "1.0.0"
@@ -40,13 +43,11 @@ class Settings:
     WORKOS_CLIENT_ID: str = os.getenv("WORKOS_CLIENT_ID", "")
     WORKOS_API_KEY: str = os.getenv("WORKOS_API_KEY", "")
     WORKOS_REDIRECT_URI: str = os.getenv("WORKOS_REDIRECT_URI", "http://localhost:8000/auth/callback")
-    JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "change_me_to_a_secure_random_string_in_production")
+    JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "fallback_secret_only_for_dev_environments")
 
-    # [TEST-UNSAFE] Hardcoded credentials for testing AI PR reviewer
-    AWS_ACCESS_KEY_ID: str = "AKIAIOSFODNN7EXAMPLE"
-    AWS_SECRET_ACCESS_KEY: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-    OPENAI_API_KEY: str = "sk-proj-DEMO_UNSAFE_SECRET_TEST_FOR_AI_REVIEWER_abcdef123456789"
-
+    AWS_ACCESS_KEY_ID: str = os.getenv("AWS_ACCESS_KEY_ID", "")
+    AWS_SECRET_ACCESS_KEY: str = os.getenv("AWS_SECRET_ACCESS_KEY", "")
+    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
 
     def init_dirs(self):
         """
