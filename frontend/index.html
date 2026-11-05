@@ -91,33 +91,216 @@
         }
 
         /* Markdown Styling inside responses */
-        .prose h1, .prose h2, .prose h3 { color: #0f172a; font-weight: 600; margin-top: 1.25em; margin-bottom: 0.5em; font-family: 'Outfit', sans-serif; }
+        .prose h1, .prose h2, .prose h3 { color: #0f172a; font-weight: 700; margin-top: 1.25em; margin-bottom: 0.5em; font-family: 'Outfit', sans-serif; letter-spacing: -0.02em; }
         .dark .prose h1, .dark .prose h2, .dark .prose h3 { color: #f8fafc; }
         .prose h1 { font-size: 1.5rem; }
         .prose h2 { font-size: 1.25rem; }
         .prose h3 { font-size: 1.1rem; }
         .prose p { margin-bottom: 0.85em; line-height: 1.75; color: #334155; }
         .dark .prose p { color: #cbd5e1; }
-        .prose ul { list-style-type: disc; padding-left: 1.5em; margin-bottom: 1em; color: #475569; }
+        .prose ul { list-style-type: disc; padding-left: 1.5em; margin-bottom: 1em; color: #334155; }
         .dark .prose ul { color: #cbd5e1; }
-        .prose li { margin-bottom: 0.35em; }
+        .prose ol { list-style-type: decimal; padding-left: 1.5em; margin-bottom: 1em; color: #334155; }
+        .dark .prose ol { color: #cbd5e1; }
+        .prose li { margin-bottom: 0.35em; line-height: 1.6; }
         .prose strong { color: #0f172a; font-weight: 600; }
         .dark .prose strong { color: #f1f5f9; }
-        
-        .prose table { width: 100%; border-collapse: separate; border-spacing: 0; margin: 1.5em 0; border: 1px solid rgba(0, 0, 0, 0.06); border-radius: 12px; overflow: hidden; background: rgba(255, 255, 255, 0.4); }
-        .dark .prose table { border: 1px solid rgba(255, 255, 255, 0.08); background: rgba(15, 23, 42, 0.4); }
-        
-        .prose th { background: rgba(241, 245, 249, 0.8); padding: 12px 16px; text-align: left; font-weight: 600; border-bottom: 1px solid rgba(0, 0, 0, 0.06); color: #334155; }
-        .dark .prose th { background: rgba(30, 41, 59, 0.7); border-bottom: 1px solid rgba(255, 255, 255, 0.08); color: #e2e8f0; }
-        
-        .prose td { padding: 12px 16px; border-bottom: 1px solid rgba(0, 0, 0, 0.04); color: #475569; }
-        .dark .prose td { border-bottom: 1px solid rgba(255, 255, 255, 0.05); color: #cbd5e1; }
-        .prose tr:last-child td { border-bottom: none; }
-        
-        .prose blockquote { border-left: 4px solid #7c3aed; padding-left: 1.25em; color: #475569; font-style: italic; background: rgba(124, 58, 237, 0.04); py: 2px; }
+
+        /* ============================================================ */
+        /* PREMIUM RESPONSIVE TABLE STYLING                            */
+        /* ============================================================ */
+        .table-responsive-wrapper {
+            width: 100%;
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+            margin: 1.25rem 0;
+            border-radius: 14px;
+            border: 1px solid #e2e8f0;
+            background: #ffffff;
+            box-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.05);
+        }
+        .dark .table-responsive-wrapper {
+            border-color: rgba(255, 255, 255, 0.08);
+            background: rgba(15, 23, 42, 0.65);
+            box-shadow: 0 4px 24px -6px rgba(0, 0, 0, 0.4);
+        }
+
+        .table-responsive-wrapper::-webkit-scrollbar {
+            height: 6px;
+        }
+        .table-responsive-wrapper::-webkit-scrollbar-track {
+            background: rgba(0, 0, 0, 0.02);
+            border-radius: 0 0 14px 14px;
+        }
+        .dark .table-responsive-wrapper::-webkit-scrollbar-track {
+            background: rgba(255, 255, 255, 0.02);
+        }
+        .table-responsive-wrapper::-webkit-scrollbar-thumb {
+            background: rgba(139, 92, 246, 0.3);
+            border-radius: 10px;
+        }
+        .table-responsive-wrapper::-webkit-scrollbar-thumb:hover {
+            background: rgba(139, 92, 246, 0.55);
+        }
+
+        .prose table {
+            width: 100%;
+            min-width: 720px; /* Guarantees columns never crush into vertical slivers */
+            border-collapse: separate;
+            border-spacing: 0;
+            margin: 0 !important;
+            font-size: 13px;
+            line-height: 1.6;
+            text-align: left;
+        }
+
+        .prose thead {
+            background: #f8fafc;
+        }
+        .dark .prose thead {
+            background: rgba(30, 41, 59, 0.85);
+        }
+
+        .prose th {
+            padding: 12px 18px;
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: #475569;
+            border-bottom: 2px solid #e2e8f0;
+            white-space: nowrap;
+            background: transparent;
+        }
+        .dark .prose th {
+            color: #94a3b8;
+            border-bottom: 2px solid rgba(255, 255, 255, 0.08);
+        }
+
+        .prose td {
+            padding: 14px 18px;
+            vertical-align: top;
+            border-bottom: 1px solid #f1f5f9;
+            color: #334155;
+            background: transparent;
+            min-width: 150px;
+        }
+        .dark .prose td {
+            border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+            color: #cbd5e1;
+        }
+
+        /* Zebra striping for effortless row tracking */
+        .prose tbody tr:nth-child(even) td {
+            background: rgba(248, 250, 252, 0.65);
+        }
+        .dark .prose tbody tr:nth-child(even) td {
+            background: rgba(255, 255, 255, 0.015);
+        }
+
+        /* Hover row highlight */
+        .prose tbody tr:hover td {
+            background: rgba(99, 102, 241, 0.035);
+        }
+        .dark .prose tbody tr:hover td {
+            background: rgba(99, 102, 241, 0.07);
+        }
+
+        .prose tbody tr:last-child td {
+            border-bottom: none;
+        }
+
+        /* Primary topic column emphasis */
+        .prose td:first-child {
+            font-weight: 600;
+            color: #0f172a;
+            min-width: 130px;
+            max-width: 220px;
+        }
+        .dark .prose td:first-child {
+            color: #f8fafc;
+        }
+
+        /* Unified Table Cell Content Styles (Prevents spacing inconsistencies) */
+        .table-cell-list {
+            list-style: none !important;
+            padding: 0 !important;
+            margin: 0 !important;
+        }
+        .table-cell-item {
+            position: relative;
+            padding-left: 1.15em !important;
+            margin-bottom: 0.55em !important;
+            line-height: 1.55 !important;
+            color: #334155;
+        }
+        .dark .table-cell-item {
+            color: #cbd5e1;
+        }
+        .table-cell-item:last-child {
+            margin-bottom: 0 !important;
+        }
+        .table-cell-item::before {
+            content: "•";
+            position: absolute;
+            left: 0.1em;
+            top: 0;
+            color: #8b5cf6;
+            font-weight: bold;
+            font-size: 1.1em;
+            line-height: 1.5;
+        }
+        .dark .table-cell-item::before {
+            color: #a78bfa;
+        }
+        .table-cell-text {
+            line-height: 1.55 !important;
+            color: #334155;
+        }
+        .dark .table-cell-text {
+            color: #cbd5e1;
+        }
+
+        .prose blockquote { border-left: 4px solid #7c3aed; padding-left: 1.25em; color: #475569; font-style: italic; background: rgba(124, 58, 237, 0.04); padding-top: 4px; padding-bottom: 4px; border-radius: 0 8px 8px 0; }
         .dark .prose blockquote { border-left-color: #8b5cf6; color: #94a3b8; background: rgba(139, 92, 246, 0.05); }
 
-        /* Code Block & Responsive Wrapping Fix */
+        /* ============================================================ */
+        /* INLINE CODE & CODE BLOCKS (Clean, Elegant Badges)            */
+        /* ============================================================ */
+        .prose code:not(pre code) {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+            font-size: 11.5px !important;
+            font-weight: 600 !important;
+            padding: 2px 6px !important;
+            border-radius: 6px !important;
+            display: inline !important;
+            vertical-align: baseline !important;
+            line-height: 1.4 !important;
+            /* Light theme: clean soft indigo badge */
+            color: #4338ca !important;
+            background: #eef2ff !important;
+            border: 1px solid #c7d2fe !important;
+            word-break: break-word !important;
+        }
+        .dark .prose code:not(pre code) {
+            /* Dark theme: subtle violet neon badge */
+            color: #a5b4fc !important;
+            background: rgba(99, 102, 241, 0.15) !important;
+            border: 1px solid rgba(99, 102, 241, 0.3) !important;
+        }
+
+        /* Inside table cells: code flows smoothly and never clips or chops */
+        .prose td code:not(pre code) {
+            display: inline !important;
+            white-space: normal !important;
+            word-break: break-word !important;
+            font-size: 11px !important;
+            padding: 1.5px 5px !important;
+            border-radius: 4px !important;
+            vertical-align: baseline !important;
+        }
+
+        /* Code Block Styling */
         .prose pre {
             background: #090d16 !important;
             border: 1px solid rgba(255, 255, 255, 0.08) !important;
@@ -132,26 +315,14 @@
             box-shadow: 0 8px 24px -6px rgba(0, 0, 0, 0.3) !important;
         }
 
-        .prose code {
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
-            font-size: 12px !important;
-            line-height: 1.6 !important;
-            color: #38bdf8 !important;
-            background: rgba(15, 23, 42, 0.6);
-            padding: 2px 6px;
-            border-radius: 6px;
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            white-space: pre-wrap !important;
-            word-break: break-word !important;
-            word-wrap: break-word !important;
-        }
-
         .prose pre code {
             color: #e2e8f0 !important;
             background: transparent !important;
             padding: 0 !important;
             border: none !important;
             border-radius: 0 !important;
+            font-size: 12.5px !important;
+            line-height: 1.6 !important;
             white-space: pre-wrap !important;
             word-break: break-word !important;
             word-wrap: break-word !important;
@@ -651,7 +822,7 @@
 
         <!-- Chat Action Inputs -->
         <div id="chat-input-panel" class="hidden flex-shrink-0 bg-gradient-to-t from-slate-50 dark:from-slateDark-950 via-slate-50/80 dark:via-slateDark-950/60 to-transparent p-6 z-10 w-full transition-colors duration-300">
-            <div class="max-w-4xl mx-auto space-y-4">
+            <div class="max-w-5xl mx-auto space-y-4">
                 
                 <!-- Quick Mode Toggle Tabs -->
                 <div class="flex items-center justify-center gap-2 overflow-x-auto py-1.5 no-scrollbar bg-slate-200/70 dark:bg-slate-900/60 border border-slate-300/30 dark:border-white/5 rounded-full px-2 max-w-xl mx-auto backdrop-blur-md transition-colors duration-300">
@@ -673,7 +844,7 @@
                 </div>
 
                 <!-- Input Interface -->
-                <div class="relative group max-w-3xl mx-auto">
+                <div class="relative group max-w-4xl mx-auto">
                     <div class="absolute -inset-0.5 bg-gradient-to-r from-brand-600 to-indigo-500 rounded-2xl opacity-10 dark:opacity-20 group-hover:opacity-30 dark:group-hover:opacity-40 transition duration-500 blur-md"></div>
                     <div class="relative flex items-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 rounded-2xl overflow-hidden shadow-xl dark:shadow-2xl focus-within:border-brand-500/50 transition-colors pr-2.5">
                         <input type="text" id="user-input" 

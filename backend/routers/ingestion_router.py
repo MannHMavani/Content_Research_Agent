@@ -1,6 +1,7 @@
 import os
 import shutil
 import time
+import logging
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Path, Depends, BackgroundTasks
 from typing import Optional
 from backend.config.settings import settings
@@ -16,11 +17,30 @@ from backend.database.database import (
     get_document_task
 )
 
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Upload validation constants
+# ---------------------------------------------------------------------------
+MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024  # 100 MB hard limit per upload
+
+ALLOWED_EXTENSIONS = {
+    # Documents
+    ".pdf", ".docx", ".txt", ".csv", ".md", ".xlsx", ".xls", ".pptx",
+    # Images
+    ".jpg", ".jpeg", ".png", ".webp",
+    # Audio
+    ".mp3", ".wav", ".m4a",
+    # Video
+    ".mp4", ".mov", ".mkv",
+}
+
 router = APIRouter(
-    prefix="/ingestion", 
+    prefix="/ingestion",
     tags=["Ingestion"],
     dependencies=[Depends(get_current_user)]
 )
+
 
 def get_workspace_id(current_user: dict) -> int:
     """Helper to extract workspace identifier from JWT payload."""
@@ -29,26 +49,69 @@ def get_workspace_id(current_user: dict) -> int:
         raise HTTPException(status_code=401, detail="Workspace identity could not be established.")
     return int(workspace_id)
 
+
+def _validate_upload(file: UploadFile) -> None:
+    """
+    Validates uploaded file extension and size before writing to disk.
+
+    Raises HTTPException 400 for unsupported types or files exceeding the
+    size limit, preventing storage of unprocessable or oversized payloads.
+    """
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{ext}'. "
+                   f"Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
+        )
+    # file.size is populated by FastAPI/Starlette when Content-Length is present
+    if file.size is not None and file.size > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds the maximum allowed size of "
+                   f"{MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
+        )
+
+
 @router.post("/upload", response_model=StandardResponse)
 async def upload_file(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...), 
+    file: UploadFile = File(...),
     conversation_id: Optional[int] = Form(None),
     current_user: dict = Depends(get_current_user)
 ):
     """
     Handles file uploads and enqueues indexing as a background task.
+
+    Validates file type and size before saving to disk, then delegates
+    all heavy processing to a background worker so the HTTP response is
+    returned immediately without blocking.
     """
     workspace_id = get_workspace_id(current_user)
+
+    # Authorization: ensure the conversation belongs to this workspace.
     if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
+    # Validate before writing anything to disk.
+    _validate_upload(file)
+
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     file_path = os.path.join(settings.UPLOAD_DIR, file.filename)
-    
+
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
-    
+
+    # Post-write size guard (catches cases where Content-Length was absent).
+    actual_size = os.path.getsize(file_path)
+    if actual_size > MAX_FILE_SIZE_BYTES:
+        os.remove(file_path)
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds the maximum allowed size of "
+                   f"{MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
+        )
+
     try:
         task_id = await create_document_task(workspace_id, file.filename, conversation_id=conversation_id)
         background_tasks.add_task(
@@ -58,6 +121,7 @@ async def upload_file(
             workspace_id,
             conversation_id
         )
+        logger.info("File upload accepted", extra={"filename": file.filename, "workspace_id": workspace_id})
         return success_response(
             message="File upload accepted and processing in background",
             data={
@@ -69,7 +133,8 @@ async def upload_file(
     except Exception as e:
         if os.path.exists(file_path):
             os.remove(file_path)
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Failed to enqueue upload task for %s", file.filename)
+        raise HTTPException(status_code=500, detail="Failed to enqueue file for processing.")
 
 @router.post("/paste", response_model=StandardResponse)
 async def paste_content(

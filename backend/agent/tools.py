@@ -80,6 +80,12 @@ compare_prompt = PromptTemplate.from_template(
     - If keyframe/image URLs are present, embed them using: `![Keyframe](/storage/extracted_frames/frame_001.jpg)`.
     - CRITICAL MEDIA HANDLING: The 'Context' contains text descriptions of images/media. Treat these descriptions AS IF you are looking directly at the media. DO NOT tell the user you cannot see/view the image.
     - CRITICAL: Output the result as a Markdown Table.
+    - TABLE FORMATTING RULES (STRICT):
+      1. Keep cell text concise, legible, and well-structured.
+      2. If a column contains bullet points, format items with standard bullets (`• `) consistently across all rows in that column. Do not mix bullets in some rows and plain text in others.
+      3. Separate multiple items in a table cell using a single `<br>• ` (never use blank lines or consecutive `<br>` tags).
+      4. Format Knowledge Graph citations cleanly as `(KG: Subject → Object)` instead of raw triplet dumps.
+      5. Use standard ASCII spaces and hyphens (avoid narrow non-breaking spaces or unusual Unicode symbols).
     - Add a brief analysis below the table in Markdown text.
     """
 )
@@ -128,7 +134,13 @@ insight_prompt = PromptTemplate.from_template(
     4. CRITICAL: Strictly follow the length constraints in the User Request (e.g., if asked for "2 lines", give exactly 2 lines).
     5. CRITICAL: If the user mentions a specific file name, IGNORE context from all other files.
     6. Provide actionable recommendations based ONLY on the targeted data.
-    7. Format the output in professional Markdown.
+    7. If generating a table:
+       - Keep cell content balanced, concise, and legible.
+       - Use consistent bullet points (`• `) across all multi-item columns rather than mixing bullets in some cells and plain text in others.
+       - Separate bulleted items in a cell with a single `<br>• ` cleanly without empty lines or double `<br>` tags.
+       - Format Knowledge Graph citations cleanly as `(KG: Subject → Object)`.
+       - Use standard ASCII spaces and hyphens.
+    8. Format the output in professional Markdown.
     """
 )
 insight_chain = insight_prompt | llm | StrOutputParser()
