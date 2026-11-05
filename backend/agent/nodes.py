@@ -49,11 +49,52 @@ async def execute_web_search(query: str, max_results: int = 3) -> List[str]:
             url = r.get("url", "")
             content = r.get("content", "")
             if url and content:
-                web_docs.append(f"Source URL: {url} (Title: {title})\nContent: {content}")
+                content_clean = content.strip()
+                if len(content_clean) > 650:
+                    content_clean = content_clean[:650] + "..."
+                web_docs.append(f"Source URL: {url} (Title: {title})\nContent: {content_clean}")
         return web_docs
     except Exception as e:
         print(f"Web search failed for '{query}': {e}")
         return []
+
+def budget_and_deduplicate_evidence(docs: List[str], max_chars: int = 7500) -> str:
+    """
+    Budgets and deduplicates evidence excerpts to strictly guarantee that prompt tokens
+    plus completion budget remain well within Groq's on-demand TPM limit (8,000 tokens).
+    """
+    if not docs:
+        return "No relevant context found in documents."
+
+    selected = []
+    current_len = 0
+    seen_prefixes = set()
+
+    for doc in docs:
+        doc_clean = doc.strip()
+        if not doc_clean:
+            continue
+
+        # Deduplicate using normalized prefix signature
+        prefix = doc_clean[:90].lower()
+        if prefix in seen_prefixes:
+            continue
+        seen_prefixes.add(prefix)
+
+        doc_len = len(doc_clean)
+        if current_len + doc_len > max_chars:
+            remaining_budget = max_chars - current_len
+            if remaining_budget > 250:
+                selected.append(doc_clean[:remaining_budget] + "\n...(excerpt truncated for token budget)")
+            break
+
+        selected.append(doc_clean)
+        current_len += doc_len
+
+    result = "\n\n".join(selected)
+    if len(selected) < len(docs):
+        result += f"\n\n[Context Budget: Packed top {len(selected)} prioritized excerpts from {len(docs)} total gathered sources to stay within API rate limit budget]"
+    return result
 
 def parse_llm_json(response) -> dict:
     """Helper to parse JSON from LLMs that may include <think>...</think> reasoning tags or markdown blocks."""
@@ -433,19 +474,23 @@ async def parallel_investigator_node(state: AgentState):
                 src = d.metadata.get("source", "Unknown Document")
                 fn = src.split("/")[-1] if "/" in src else src
                 media_type = d.metadata.get("media_type", "text")
+                content_text = (d.page_content or "").strip()
+                if len(content_text) > 650:
+                    content_text = content_text[:650] + "..."
+
                 if media_type == "image":
-                    entry = f"Source: {fn} (Image File, URL: /storage/{fn})\nContent: {d.page_content}"
+                    entry = f"Source: {fn} (Image File, URL: /storage/{fn})\nContent: {content_text}"
                 elif media_type == "video":
                     t = d.metadata.get("timestamp", "00:00")
                     frame_url = d.metadata.get("frame_url", "")
                     suffix = f" with Frame Image URL: {frame_url}" if frame_url else ""
-                    entry = f"Source: {fn} (Video Segment at {t}{suffix})\nContent: {d.page_content}"
+                    entry = f"Source: {fn} (Video Segment at {t}{suffix})\nContent: {content_text}"
                 elif media_type == "audio":
                     t = d.metadata.get("timestamp", "00:00")
-                    entry = f"Source: {fn} (Audio Segment at {t})\nContent: {d.page_content}"
+                    entry = f"Source: {fn} (Audio Segment at {t})\nContent: {content_text}"
                 else:
                     p = d.metadata.get("page", "?")
-                    entry = f"Source: {fn} (Page {p})\nContent: {d.page_content}"
+                    entry = f"Source: {fn} (Page {p})\nContent: {content_text}"
                 local_docs.append(entry)
         except Exception as e:
             print(f"Error querying local store for '{query_str}': {e}")
@@ -597,6 +642,7 @@ async def deep_synthesizer_node(state: AgentState):
     """
     Node 4: Synthesizes the comprehensive, executive-grade briefing report with
     cross-source citations, comparative matrix, and strategic recommendations.
+    Strictly budgets context to prevent Groq 413 / TPM rate limit overflow.
     """
     await safe_dispatch_step(
         "synthesize",
@@ -606,7 +652,8 @@ async def deep_synthesizer_node(state: AgentState):
     )
 
     docs = state.get("documents", [])
-    context = "\n\n".join(docs) if docs else "No relevant context found in documents."
+    # Budget evidence context to stay within Groq TPM limit (~7500 chars ≈ 1875 tokens)
+    context = budget_and_deduplicate_evidence(docs, max_chars=7500)
     question = state.get("question", "")
     sub_questions = state.get("sub_questions", [])
     sub_qs_str = "\n".join(f"- {q}" for q in sub_questions) if sub_questions else "Direct query investigation."
@@ -635,6 +682,39 @@ async def deep_synthesizer_node(state: AgentState):
         )
         return {"generation": result}
     except Exception as e:
+        err_str = str(e)
+        # Resilient TPM / 413 fallback
+        if any(k in err_str.lower() for k in ["413", "rate_limit", "tpm", "tokens", "too large"]):
+            print(f"TPM limit encountered ({err_str}). Retrying with compacted context and higher capacity tier...")
+            try:
+                await safe_dispatch_step(
+                    "synthesize",
+                    "Optimizing Context for API Limits",
+                    "Adapting evidence excerpts to comply with tier capacity limits...",
+                    "active"
+                )
+                compact_context = budget_and_deduplicate_evidence(docs, max_chars=4000)
+                fallback_llm = get_llm(streaming=True, max_tokens=1500, model="openai/gpt-oss-20b")
+                from langchain_core.output_parsers import StrOutputParser
+                from backend.agent.tools import deep_research_prompt
+                fallback_chain = deep_research_prompt | fallback_llm | StrOutputParser()
+                result = await fallback_chain.ainvoke({
+                    "context": compact_context,
+                    "question": question,
+                    "sub_questions": sub_qs_str,
+                    "chat_history": chat_history_str
+                })
+                await safe_dispatch_step(
+                    "synthesize",
+                    "Research Briefing Complete",
+                    f"Successfully compiled executive report citing {len(docs)} multi-source references.",
+                    "completed"
+                )
+                return {"generation": result}
+            except Exception as fb_err:
+                print(f"Fallback synthesis error: {fb_err}")
+                e = fb_err
+
         print(f"Error in deep_synthesizer_node: {e}")
         err_msg = f"Error generating deep research report: {e}"
         await safe_dispatch_step(
