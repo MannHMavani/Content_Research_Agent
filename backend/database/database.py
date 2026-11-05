@@ -171,7 +171,7 @@ async def add_triplets(triplets: list, conversation_id: int, chunk_id: int = Non
             session.add(kg)
         await session.commit()
 
-async def search_knowledge_graph(query: str, conversation_id: int, limit: int = 15) -> list:
+async def search_knowledge_graph(query: str, conversation_id: int = None, workspace_id: int = None, limit: int = 15) -> list:
     tokens = re.findall(r'\b\w{3,}\b', query.lower())
     if not tokens:
         return []
@@ -182,12 +182,14 @@ async def search_knowledge_graph(query: str, conversation_id: int, limit: int = 
             conditions.append(KnowledgeGraph.subject.ilike(f"%{token}%"))
             conditions.append(KnowledgeGraph.object_.ilike(f"%{token}%"))
         
-        result = await session.execute(
-            select(KnowledgeGraph)
-            .where(KnowledgeGraph.conversation_id == conversation_id)
-            .where(or_(*conditions))
-            .limit(limit)
-        )
+        stmt = select(KnowledgeGraph).where(or_(*conditions))
+        if conversation_id:
+            stmt = stmt.where(KnowledgeGraph.conversation_id == conversation_id)
+        elif workspace_id:
+            stmt = stmt.join(Conversation, KnowledgeGraph.conversation_id == Conversation.id).where(Conversation.workspace_id == workspace_id)
+        
+        stmt = stmt.limit(limit)
+        result = await session.execute(stmt)
         rows = result.scalars().all()
         return [f"({row.subject} --[{row.predicate}]--> {row.object_})" for row in rows]
 

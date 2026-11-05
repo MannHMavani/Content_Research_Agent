@@ -98,6 +98,8 @@ function connectWebSocket() {
         console.error("WebSocket error:", error);
     };
 
+    let activeStreamStepperSteps = [];
+
     chatSocket.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
@@ -108,14 +110,19 @@ function connectWebSocket() {
                 }
                 activeStreamMessageId = "stream-" + Date.now();
                 activeStreamText = "";
+                activeStreamStepperSteps = [];
                 appendBotStreamMessage(activeStreamMessageId);
+            } else if (data.type === "research_step") {
+                handleResearchStep(data);
             } else if (data.type === "chunk") {
                 activeStreamText += data.text;
                 updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
             } else if (data.type === "end") {
+                finalizeResearchStepper(activeStreamMessageId);
                 updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
                 activeStreamMessageId = null;
                 activeStreamText = "";
+                activeStreamStepperSteps = [];
             } else if (data.type === "error") {
                 if (activeLoadingId) {
                     removeLoading(activeLoadingId);
@@ -124,6 +131,7 @@ function connectWebSocket() {
                 if (activeStreamMessageId) {
                     updateBotStreamMessage(activeStreamMessageId, "**Error:** " + data.message, true);
                     activeStreamMessageId = null;
+                    activeStreamStepperSteps = [];
                 } else {
                     appendMessage("bot", "**Error:** " + data.message);
                 }
@@ -1144,7 +1152,7 @@ async function resetSession() {
 function setMode(mode) {
     currentMode = mode;
 
-    const activeClasses = ['active', 'bg-brand-600', 'bg-brand-500', 'text-white', 'shadow-md', 'shadow-lg', 'shadow-brand-500/25'];
+    const activeClasses = ['active', 'bg-brand-600', 'bg-brand-500', 'bg-indigo-600', 'text-white', 'shadow-md', 'shadow-lg', 'shadow-brand-500/25', 'shadow-indigo-500/25'];
     const inactiveClasses = ['text-slate-600', 'dark:text-slate-400', 'hover:text-slate-900', 'dark:hover:text-white'];
 
     document.querySelectorAll('.mode-btn').forEach(btn => {
@@ -1155,18 +1163,26 @@ function setMode(mode) {
     const activeBtn = document.querySelector(`.mode-btn[data-mode="${mode}"]`);
     if (activeBtn) {
         activeBtn.classList.remove(...inactiveClasses);
-        activeBtn.classList.add('active', 'bg-brand-600', 'text-white', 'shadow-md');
+        if (mode === 'deep_research') {
+            activeBtn.classList.add('active', 'bg-indigo-600', 'text-white', 'shadow-md', 'shadow-indigo-500/25');
+        } else {
+            activeBtn.classList.add('active', 'bg-brand-600', 'text-white', 'shadow-md');
+        }
     }
 
     const labels = {
         chat: "Auto Routing (AI Decides)",
+        deep_research: "Deep Research (Autonomous Multi-Hop)",
         summarize: "Strict Summarization",
         compare: "Multi-Doc Comparison",
         extract: "Structured Data Extraction",
         insight: "Strategic Insights"
     };
-    document.getElementById("mode-label").textContent = labels[mode];
-    showToast(`Switched to ${mode.charAt(0).toUpperCase() + mode.slice(1)} mode`, "info");
+    const modeLabel = document.getElementById("mode-label");
+    if (modeLabel) {
+        modeLabel.textContent = labels[mode] || mode;
+    }
+    showToast(`Switched to ${mode === 'deep_research' ? 'Deep Research' : mode.charAt(0).toUpperCase() + mode.slice(1)} mode`, "info");
 }
 
 // ==========================================
@@ -1219,6 +1235,8 @@ function appendBotStreamMessage(id) {
             <span class="material-symbols-rounded text-lg">terminal</span>
         </div>
         <div class="flex-1 min-w-0 max-w-4xl">
+            <!-- Real-time Deep Research Stepper Container -->
+            <div class="research-stepper-container hidden mb-3.5"></div>
             <div class="message-content glass-card border border-slate-200/80 dark:border-white/5 text-slate-800 dark:text-slate-200 w-full overflow-hidden px-6 py-5 rounded-2xl rounded-tl-none text-[13.5px] leading-relaxed prose prose-p:my-1.5 prose-ul:my-1 break-words">
                 <p></p>
             </div>
@@ -1240,6 +1258,161 @@ function appendBotStreamMessage(id) {
 
     history.scrollTop = history.scrollHeight;
     return div;
+}
+
+// ==========================================
+// DEEP RESEARCH STEPPER & ACCORDION
+// ==========================================
+function handleResearchStep(stepData) {
+    if (!activeStreamMessageId) return;
+    const div = document.getElementById(activeStreamMessageId);
+    if (!div) return;
+
+    const container = div.querySelector(".research-stepper-container");
+    if (!container) return;
+
+    // Check if this step already exists
+    const existingIndex = activeStreamStepperSteps.findIndex(s => s.step_id === stepData.step_id);
+    if (existingIndex >= 0) {
+        activeStreamStepperSteps[existingIndex] = {
+            ...activeStreamStepperSteps[existingIndex],
+            ...stepData
+        };
+    } else {
+        activeStreamStepperSteps.push({
+            step_id: stepData.step_id,
+            title: stepData.title || "Research Step",
+            detail: stepData.detail || "",
+            status: stepData.status || "active"
+        });
+    }
+
+    renderLiveStepper(container, activeStreamStepperSteps);
+    triggerSmoothScroll();
+}
+
+function renderLiveStepper(container, steps) {
+    if (!container || !steps.length) return;
+    container.classList.remove("hidden");
+
+    const completedCount = steps.filter(s => s.status === "completed").length;
+    const isOngoing = steps.some(s => s.status === "active");
+
+    const stepsHtml = steps.map((step) => {
+        const isDone = step.status === "completed";
+        const iconHtml = isDone
+            ? `<div class="w-5 h-5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 flex items-center justify-center shrink-0">
+                 <span class="material-symbols-rounded text-xs">check</span>
+               </div>`
+            : `<div class="w-5 h-5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-500 flex items-center justify-center shrink-0 relative">
+                 <span class="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-indigo-400 opacity-75"></span>
+                 <span class="material-symbols-rounded text-xs animate-spin">progress_activity</span>
+               </div>`;
+
+        const titleClass = isDone
+            ? "text-slate-700 dark:text-slate-300 font-medium"
+            : "text-indigo-600 dark:text-indigo-400 font-bold";
+
+        const detailClass = isDone
+            ? "text-slate-400 dark:text-slate-500"
+            : "text-slate-600 dark:text-slate-300 font-medium";
+
+        return `
+            <div class="flex items-start gap-2.5 transition-all duration-300">
+                ${iconHtml}
+                <div class="min-w-0 flex-1">
+                    <p class="text-xs ${titleClass} leading-tight">${step.title}</p>
+                    ${step.detail ? `<p class="text-[11px] ${detailClass} mt-0.5 leading-snug break-words whitespace-pre-line">${step.detail}</p>` : ''}
+                </div>
+            </div>
+        `;
+    }).join("");
+
+    container.innerHTML = `
+        <div class="p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/20 border border-indigo-200/80 dark:border-indigo-500/20 shadow-sm transition-all duration-300">
+            <div class="flex items-center justify-between mb-3 pb-2.5 border-b border-indigo-100 dark:border-indigo-500/10">
+                <div class="flex items-center gap-2">
+                    <span class="relative flex h-2 w-2">
+                        ${isOngoing ? '<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>' : ''}
+                        <span class="relative inline-flex rounded-full h-2 w-2 ${isOngoing ? 'bg-indigo-500' : 'bg-emerald-500'}"></span>
+                    </span>
+                    <span class="text-[11px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                        <span class="material-symbols-rounded text-sm">troubleshoot</span> Deep Research Mode
+                    </span>
+                </div>
+                <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 px-2 py-0.5 rounded-full bg-indigo-100/60 dark:bg-indigo-900/40">
+                    ${completedCount}/${steps.length} Steps
+                </span>
+            </div>
+            <div class="space-y-3">
+                ${stepsHtml}
+            </div>
+        </div>
+    `;
+}
+
+function finalizeResearchStepper(msgId) {
+    if (!msgId || !activeStreamStepperSteps.length) return;
+    const div = document.getElementById(msgId);
+    if (!div) return;
+
+    const container = div.querySelector(".research-stepper-container");
+    if (!container) return;
+
+    const steps = [...activeStreamStepperSteps];
+    const totalSteps = steps.length;
+
+    const stepsRowsHtml = steps.map((step) => `
+        <div class="flex items-start gap-2.5 py-1.5 border-b border-slate-100 dark:border-white/5 last:border-0">
+            <span class="material-symbols-rounded text-emerald-500 text-sm shrink-0 mt-0.5">check_circle</span>
+            <div class="min-w-0 flex-1">
+                <p class="text-xs font-semibold text-slate-700 dark:text-slate-200">${step.title}</p>
+                ${step.detail ? `<p class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 whitespace-pre-line">${step.detail}</p>` : ''}
+            </div>
+        </div>
+    `).join("");
+
+    container.innerHTML = `
+        <div class="research-accordion-wrapper transition-all duration-300">
+            <div onclick="toggleResearchAccordion(this)" 
+                 class="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-slate-100/90 dark:bg-slate-800/80 border border-slate-200/80 dark:border-white/10 hover:border-indigo-500/30 transition-all cursor-pointer select-none group shadow-sm">
+                <div class="flex items-center gap-2">
+                    <span class="w-5 h-5 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
+                        <span class="material-symbols-rounded text-xs">check</span>
+                    </span>
+                    <span class="text-xs font-bold text-slate-800 dark:text-slate-100">Research Complete</span>
+                    <span class="text-[11px] text-slate-500 dark:text-slate-400 font-medium">• ${totalSteps} multi-hop steps verified</span>
+                </div>
+                <div class="flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 group-hover:underline">
+                    <span class="accordion-label">View Steps</span>
+                    <span class="material-symbols-rounded text-sm transform transition-transform duration-200 accordion-arrow">expand_more</span>
+                </div>
+            </div>
+            <div class="research-accordion-body hidden mt-2 p-3.5 rounded-xl bg-slate-50/90 dark:bg-slate-900/60 border border-slate-200/70 dark:border-white/5 space-y-1">
+                ${stepsRowsHtml}
+            </div>
+        </div>
+    `;
+}
+
+function toggleResearchAccordion(trigger) {
+    const wrapper = trigger.closest(".research-accordion-wrapper");
+    if (!wrapper) return;
+    const body = wrapper.querySelector(".research-accordion-body");
+    const arrow = wrapper.querySelector(".accordion-arrow");
+    const label = wrapper.querySelector(".accordion-label");
+    if (!body) return;
+
+    const isClosed = body.classList.contains("hidden");
+    if (isClosed) {
+        body.classList.remove("hidden");
+        if (arrow) arrow.classList.add("rotate-180");
+        if (label) label.textContent = "Hide Steps";
+    } else {
+        body.classList.add("hidden");
+        if (arrow) arrow.classList.remove("rotate-180");
+        if (label) label.textContent = "View Steps";
+    }
 }
 
 let streamRenderRaf = null;

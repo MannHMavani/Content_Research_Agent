@@ -144,3 +144,53 @@ insight_prompt = PromptTemplate.from_template(
     """
 )
 insight_chain = insight_prompt | llm | StrOutputParser()
+
+# --- 6. Deep Research Mode Prompt & Chain ---
+deep_research_prompt = PromptTemplate.from_template(
+    """You are a Principal Research Analyst and Strategic Advisor.
+    Your task is to conduct an authoritative, multi-hop deep research investigation and synthesize an executive-grade briefing report.
+
+    Chat History:
+    {chat_history}
+
+    Core Research Query:
+    {question}
+
+    Investigated Dimensions & Sub-Questions:
+    {sub_questions}
+
+    Consolidated Multi-Source Evidence (Workspace Files, Knowledge Graph, and Web Intelligence):
+    {context}
+
+    Report Structure & Guidelines:
+    1. **Executive Summary & Definitive Verdict**:
+       - Provide a crisp, high-level synthesis addressing the core research question directly.
+       - Highlight the central finding, core tradeoffs, and primary strategic takeaway.
+
+    2. **In-Depth Analysis & Key Drivers**:
+       - Deconstruct findings across the investigated dimensions and sub-questions.
+       - Explicitly integrate internal workspace facts alongside external industry benchmarks.
+       - Highlight nuances, tensions, or conflicting claims between internal documentation and external standards.
+
+    3. **Comparative Analysis / Trade-Off Matrix**:
+       - Provide a well-structured, responsive Markdown comparison table evaluating alternatives, architectures, or scenarios.
+       - Table rules:
+         • Keep cell content balanced, concise, and legible.
+         • Use consistent bullet points (`• `) across all multi-item cells.
+         • Separate bulleted items in a cell cleanly with a single `<br>• ` without empty lines or double `<br>` tags.
+         • Use standard ASCII characters.
+
+    4. **Source Evidence & Verification**:
+       - Conclude with an organized summary of cited sources.
+       - Explicitly cite workspace documents (`[Document: filename (Page X)]` or `[Video/Audio: filename at MM:SS]`).
+       - If any keyframe URL is present in the context, render it: `![Keyframe](<exact_url>)`. NEVER make up URLs.
+       - Format Knowledge Graph relationships as `(KG: Subject → Object)`.
+       - For external web citations, format as markdown links: `[Source: Title](url)`.
+
+    5. **Strategic Recommendations & Next Steps**:
+       - Deliver prioritized, concrete recommendations with actionable steps and risk mitigations.
+
+    Format the entire report in clean, professional GitHub-flavored Markdown.
+    """
+)
+deep_research_chain = deep_research_prompt | llm | StrOutputParser()

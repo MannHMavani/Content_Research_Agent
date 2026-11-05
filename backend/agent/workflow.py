@@ -12,7 +12,9 @@ from langchain_core.output_parsers import JsonOutputParser
 from backend.agent.nodes import (
     router_node, retrieve_node, summarize_node, 
     compare_node, extract_node, insight_node, qa_node,
-    evaluate_context_node, web_search_node
+    evaluate_context_node, web_search_node,
+    query_decomposer_node, parallel_investigator_node,
+    gap_analyzer_node, deep_synthesizer_node
 )
 
 def build_graph():
@@ -20,10 +22,11 @@ def build_graph():
     Initializes and compiles the LangGraph state machine for the research agent.
     
     This function defines the computational graph by:
-    1. Registering nodes for retrieval, routing, and specific analysis tools.
-    2. Establishing the linear path from document retrieval to query routing.
-    3. Implementing conditional branching logic to direct the flow to specialized 
-       LLM chains based on the user's intent.
+    1. Registering nodes for retrieval, routing, specialized single-turn tools,
+       and autonomous iterative multi-hop deep research.
+    2. Establishing entry retrieval flow and adaptive web search evaluation.
+    3. Implementing conditional branching for single-turn vs deep research workflows.
+    4. Managing the multi-hop reflection loop (decomposer -> investigator -> gap reflection -> synthesizer).
     
     Returns:
         CompiledGraph: A compiled LangGraph instance ready to invoke with an AgentState.
@@ -41,6 +44,12 @@ def build_graph():
     workflow.add_node("extract", extract_node)
     workflow.add_node("insight", insight_node)
     workflow.add_node("qa", qa_node)
+
+    # Deep Research Nodes
+    workflow.add_node("query_decomposer", query_decomposer_node)
+    workflow.add_node("parallel_investigator", parallel_investigator_node)
+    workflow.add_node("gap_analyzer", gap_analyzer_node)
+    workflow.add_node("deep_synthesizer", deep_synthesizer_node)
 
     # --- Edge Definitions ---
     # Entry flow: First retrieve context, then evaluate if web search is needed.
@@ -67,18 +76,16 @@ def build_graph():
     # After web search completes, it goes to the router node
     workflow.add_edge("web_search", "router")
 
-    def route_decision(state: AgentState) -> Literal["summarize", "compare", "extract", "insight", "qa"]:
+    def route_decision(state: AgentState) -> Literal["summarize", "compare", "extract", "insight", "qa", "query_decomposer"]:
         """
         A conditional edge function that reads the classification from the router node.
-
-        Args:
-            state (AgentState): The current graph state containing the 'generation' key 
-                                populated by the router.
-
-        Returns:
-            str: The name of the next node to transition to.
         """
-        category = state["generation"]
+        if state.get("is_deep_research", False):
+            return "query_decomposer"
+
+        category = state.get("generation", "qa")
+        if category == "deep_research":
+            return "query_decomposer"
         if category in ["summarize", "compare", "extract", "insight", "qa"]:
             return category
         return "qa"  # Default fallback
@@ -92,7 +99,30 @@ def build_graph():
             "compare": "compare",
             "extract": "extract",
             "insight": "insight",
-            "qa": "qa"
+            "qa": "qa",
+            "query_decomposer": "query_decomposer"
+        }
+    )
+
+    # --- Deep Research Multi-Hop Loop Wiring ---
+    workflow.add_edge("query_decomposer", "parallel_investigator")
+    workflow.add_edge("parallel_investigator", "gap_analyzer")
+
+    def should_continue_research(state: AgentState) -> Literal["parallel_investigator", "deep_synthesizer"]:
+        """
+        Evaluates whether gap analyzer detected critical missing dimensions
+        and safe iteration budget permits another hop.
+        """
+        if state.get("generation") == "continue_research":
+            return "parallel_investigator"
+        return "deep_synthesizer"
+
+    workflow.add_conditional_edges(
+        "gap_analyzer",
+        should_continue_research,
+        {
+            "parallel_investigator": "parallel_investigator",
+            "deep_synthesizer": "deep_synthesizer"
         }
     )
 
@@ -103,6 +133,7 @@ def build_graph():
     workflow.add_edge("extract", END)
     workflow.add_edge("insight", END)
     workflow.add_edge("qa", END)
+    workflow.add_edge("deep_synthesizer", END)
 
     return workflow.compile()
 
