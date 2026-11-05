@@ -321,3 +321,134 @@ async def get_document_task(task_id: int, workspace_id: int = None) -> dict | No
         }
 
 
+async def get_knowledge_graph_data(workspace_id: int, conversation_id: int = None) -> dict:
+    """Fetches nodes, edges, and relationship metadata for visualization (read-only)."""
+    async with AsyncSessionLocal() as session:
+        stmt = (
+            select(
+                KnowledgeGraph.id,
+                KnowledgeGraph.conversation_id,
+                KnowledgeGraph.subject,
+                KnowledgeGraph.predicate,
+                KnowledgeGraph.object_,
+                KnowledgeGraph.chunk_id,
+                Document.metadata_json,
+                Document.content
+            )
+            .join(Conversation, KnowledgeGraph.conversation_id == Conversation.id)
+            .outerjoin(Document, KnowledgeGraph.chunk_id == Document.id)
+            .where(Conversation.workspace_id == workspace_id)
+        )
+        if conversation_id is not None:
+            stmt = stmt.where(KnowledgeGraph.conversation_id == conversation_id)
+
+        result = await session.execute(stmt)
+        rows = result.all()
+
+        nodes_dict = {}
+        edges = []
+        predicates = set()
+
+        for r in rows:
+            kg_id, conv_id, s, p, o, chunk_id, meta, content = r
+            s = (s or "").strip()
+            o = (o or "").strip()
+            p = (p or "").strip()
+            if not s or not o:
+                continue
+
+            source_file = None
+            if meta and isinstance(meta, dict) and "source" in meta:
+                source_file = os.path.basename(meta["source"])
+
+            predicates.add(p)
+
+            # Register subject node
+            if s not in nodes_dict:
+                nodes_dict[s] = {
+                    "id": s,
+                    "label": s,
+                    "in_degree": 0,
+                    "out_degree": 0,
+                    "degree": 0,
+                    "sources": set()
+                }
+            nodes_dict[s]["out_degree"] += 1
+            nodes_dict[s]["degree"] += 1
+            if source_file:
+                nodes_dict[s]["sources"].add(source_file)
+
+            # Register object node
+            if o not in nodes_dict:
+                nodes_dict[o] = {
+                    "id": o,
+                    "label": o,
+                    "in_degree": 0,
+                    "out_degree": 0,
+                    "degree": 0,
+                    "sources": set()
+                }
+            nodes_dict[o]["in_degree"] += 1
+            nodes_dict[o]["degree"] += 1
+            if source_file:
+                nodes_dict[o]["sources"].add(source_file)
+
+            # Register edge
+            snippet = (content[:240] + "...") if content and len(content) > 240 else (content or "")
+            edges.append({
+                "id": f"e_{kg_id}",
+                "from": s,
+                "to": o,
+                "label": p,
+                "predicate": p,
+                "conversation_id": conv_id,
+                "chunk_id": chunk_id,
+                "source_doc": source_file,
+                "snippet": snippet
+            })
+
+        # Calculate node groups and sizes based on connectivity
+        nodes = []
+        for node_id, data in nodes_dict.items():
+            deg = data["degree"]
+            if deg >= 4:
+                group = "core"
+                color = "#6366f1"
+                size = 28
+            elif data["out_degree"] > 0 and data["in_degree"] == 0:
+                group = "source"
+                color = "#3b82f6"
+                size = 20
+            elif data["in_degree"] > 0 and data["out_degree"] == 0:
+                group = "leaf"
+                color = "#10b981"
+                size = 18
+            else:
+                group = "intermediate"
+                color = "#8b5cf6"
+                size = 22
+
+            nodes.append({
+                "id": node_id,
+                "label": node_id,
+                "degree": deg,
+                "in_degree": data["in_degree"],
+                "out_degree": data["out_degree"],
+                "group": group,
+                "color": color,
+                "size": size,
+                "sources": sorted(list(data["sources"]))
+            })
+
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "stats": {
+                "total_nodes": len(nodes),
+                "total_edges": len(edges),
+                "predicates": sorted(list(predicates))
+            }
+        }
+
+
+

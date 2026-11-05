@@ -1,6 +1,12 @@
 import uvicorn
 import os
 import sys
+import warnings
+
+# Suppress harmless resource_tracker warning triggered by PyTorch/Tokenizers during uvicorn reload
+warnings.filterwarnings("ignore", category=UserWarning, module="multiprocessing.resource_tracker")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles

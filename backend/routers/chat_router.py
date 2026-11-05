@@ -1,10 +1,12 @@
-from fastapi import APIRouter, HTTPException, Path, Depends, WebSocket, WebSocketDisconnect
+from typing import Optional
+from fastapi import APIRouter, HTTPException, Path, Query, Depends, WebSocket, WebSocketDisconnect
 from backend.schemas.api_models import ChatRequest, CreateConversationRequest, RenameConversationRequest
 from backend.utils.responses import success_response
 from backend.agent.workflow import research_agent
 from backend.database.database import (
     create_conversation, get_conversations, add_message, get_messages, 
-    verify_conversation_owner, delete_conversation, rename_conversation
+    verify_conversation_owner, delete_conversation, rename_conversation,
+    get_knowledge_graph_data
 )
 from langchain_core.messages import HumanMessage, AIMessage
 from backend.utils.dependencies import get_current_user, get_current_user_ws
@@ -111,6 +113,21 @@ async def get_conversation_history(conv_id: int = Path(...), current_user: dict 
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     msgs = await get_messages(conv_id, workspace_id=workspace_id)
     return success_response(message="Messages fetched", data=msgs)
+
+# --- 2. Knowledge Graph Endpoint ---
+@router.get("/graph")
+async def get_graph(
+    conversation_id: Optional[int] = Query(None, description="Optional conversation ID to filter graph"),
+    current_user: dict = Depends(get_current_user)
+):
+    """Fetches nodes, edges, and relationship statistics for knowledge graph visualization (read-only)."""
+    workspace_id = get_workspace_id(current_user)
+    if conversation_id is not None:
+        if not await verify_conversation_owner(conversation_id, workspace_id):
+            raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+    
+    graph_data = await get_knowledge_graph_data(workspace_id=workspace_id, conversation_id=conversation_id)
+    return success_response(message="Knowledge graph fetched", data=graph_data)
 
 # --- WebSocket Chat Streaming Endpoint ---
 @router.websocket("/ws/chat")

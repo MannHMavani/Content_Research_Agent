@@ -106,6 +106,7 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
     from backend.services.multimodal.image_processor import caption_image_with_vision
     import tempfile
     import concurrent.futures
+    import uuid
     
     doc_chunks = []
     try:
@@ -114,6 +115,7 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
         temp_dir = tempfile.gettempdir()
         
         extracted_image_tasks = []
+        seen_xrefs = set()
         image_count = 0
         
         for page_num in range(len(doc)):
@@ -122,11 +124,24 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
             
             for img_idx, img_info in enumerate(image_list):
                 xref = img_info[0]
+                # Avoid processing the same image object (e.g. repeated logo/header) multiple times
+                if xref in seen_xrefs:
+                    continue
+                seen_xrefs.add(xref)
+
                 base_image = doc.extract_image(xref)
+                # Skip tiny icons, bullets, or decorative spacers (< 50x50 px)
+                width = base_image.get("width", 0)
+                height = base_image.get("height", 0)
+                if width < 50 or height < 50:
+                    continue
+
                 image_bytes = base_image["image"]
                 image_ext = base_image["ext"]
                 
-                temp_image_path = os.path.join(temp_dir, f"extracted_pdf_img_{xref}.{image_ext}")
+                # Use a unique UUID to prevent file name collisions and worker deletion race conditions
+                unique_suffix = uuid.uuid4().hex[:8]
+                temp_image_path = os.path.join(temp_dir, f"extracted_pdf_img_{unique_suffix}_{xref}.{image_ext}")
                 with open(temp_image_path, "wb") as f:
                     f.write(image_bytes)
                 
@@ -162,7 +177,10 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
                 return None
             finally:
                 if os.path.exists(img_path):
-                    os.remove(img_path)
+                    try:
+                        os.remove(img_path)
+                    except OSError:
+                        pass
 
         if extracted_image_tasks:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(extracted_image_tasks))) as executor:
