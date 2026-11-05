@@ -351,6 +351,9 @@ async function switchConversation(id) {
 
     // Fetch and populate active files for this conversation
     await fetchActiveFiles(id);
+    if (typeof updateKnowledgeGraphBadge === 'function') {
+        updateKnowledgeGraphBadge(id);
+    }
 }
 
 async function fetchActiveFiles(conversationId) {
@@ -1416,5 +1419,559 @@ async function logout() {
     // logout redirect natively without triggering CORS restrictions.
     window.location.href = `${API_URL}/auth/logout`;
 }
+
+// ==========================================
+// INTERACTIVE KNOWLEDGE GRAPH VIEWER
+// ==========================================
+
+let kgNetwork = null;
+let kgData = null;
+let kgCurrentScope = 'chat'; // 'chat' or 'workspace'
+let kgSelectedNode = null;
+let kgPhysicsEnabled = true;
+let kgVisNodes = null;
+let kgVisEdges = null;
+
+async function updateKnowledgeGraphBadge(conversationId = null) {
+    const badge = document.getElementById("kg-header-badge");
+    if (!badge) return;
+    try {
+        const convId = conversationId || currentConversationId;
+        const url = convId ? `${API_URL}/tools/graph?conversation_id=${convId}` : `${API_URL}/tools/graph`;
+        const res = await fetch(url);
+        const json = await res.json();
+        if (json.status === 200 && json.data && json.data.stats) {
+            const count = json.data.stats.total_edges || 0;
+            if (count > 0) {
+                badge.textContent = count;
+                badge.classList.remove("hidden");
+            } else {
+                badge.classList.add("hidden");
+            }
+        }
+    } catch (e) {
+        // Silently ignore badge fetch errors
+    }
+}
+
+async function openKnowledgeGraphModal() {
+    const modal = document.getElementById("kg-modal");
+    if (!modal) return;
+
+    modal.classList.remove("hidden");
+    requestAnimationFrame(() => {
+        modal.classList.remove("opacity-0");
+    });
+
+    // Default to 'chat' scope if a conversation is active, else 'workspace'
+    if (!currentConversationId && kgCurrentScope === 'chat') {
+        kgCurrentScope = 'workspace';
+    }
+    updateScopeButtonsUI();
+
+    await loadAndRenderGraph();
+}
+
+function closeKnowledgeGraphModal() {
+    const modal = document.getElementById("kg-modal");
+    if (!modal) return;
+
+    closeKgInspector();
+    modal.classList.add("opacity-0");
+    setTimeout(() => {
+        modal.classList.add("hidden");
+    }, 300);
+}
+
+function updateScopeButtonsUI() {
+    const chatBtn = document.getElementById("kg-scope-chat");
+    const wsBtn = document.getElementById("kg-scope-workspace");
+    if (!chatBtn || !wsBtn) return;
+
+    if (kgCurrentScope === 'chat') {
+        chatBtn.className = "px-2.5 py-1 rounded-lg font-semibold text-brand-600 dark:text-white bg-white dark:bg-slate-700 shadow-sm transition-all text-xs";
+        wsBtn.className = "px-2.5 py-1 rounded-lg font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all text-xs";
+    } else {
+        wsBtn.className = "px-2.5 py-1 rounded-lg font-semibold text-brand-600 dark:text-white bg-white dark:bg-slate-700 shadow-sm transition-all text-xs";
+        chatBtn.className = "px-2.5 py-1 rounded-lg font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all text-xs";
+    }
+}
+
+async function switchKnowledgeGraphScope(scope) {
+    if (kgCurrentScope === scope) return;
+    kgCurrentScope = scope;
+    updateScopeButtonsUI();
+    await loadAndRenderGraph();
+}
+
+async function loadAndRenderGraph() {
+    const spinner = document.getElementById("kg-loading-spinner");
+    const emptyState = document.getElementById("kg-empty-state");
+    const statsPill = document.getElementById("kg-stats-pill");
+    const container = document.getElementById("kg-network-canvas");
+
+    if (spinner) spinner.classList.remove("hidden");
+    if (emptyState) emptyState.classList.add("hidden");
+    closeKgInspector();
+
+    try {
+        const convId = (kgCurrentScope === 'chat') ? currentConversationId : null;
+        const url = convId ? `${API_URL}/tools/graph?conversation_id=${convId}` : `${API_URL}/tools/graph`;
+        
+        const response = await fetch(url);
+        const result = await response.json();
+
+        if (result.status !== 200 || !result.data) {
+            throw new Error(result.message || "Failed to load graph data");
+        }
+
+        kgData = result.data;
+        const nodes = kgData.nodes || [];
+        const edges = kgData.edges || [];
+        const stats = kgData.stats || {};
+
+        if (statsPill) {
+            statsPill.textContent = `${nodes.length} Nodes • ${edges.length} Edges`;
+        }
+
+        // Populate Predicate Filter Dropdown
+        const predicateFilter = document.getElementById("kg-predicate-filter");
+        if (predicateFilter) {
+            predicateFilter.innerHTML = '<option value="ALL">All Relationships</option>';
+            if (stats.predicates) {
+                stats.predicates.forEach(pred => {
+                    const opt = document.createElement("option");
+                    opt.value = pred;
+                    opt.textContent = pred;
+                    predicateFilter.appendChild(opt);
+                });
+            }
+            predicateFilter.value = "ALL";
+        }
+
+        if (nodes.length === 0) {
+            if (emptyState) emptyState.classList.remove("hidden");
+            if (kgNetwork) {
+                kgNetwork.destroy();
+                kgNetwork = null;
+            }
+            return;
+        }
+
+        renderVisNetwork(container, nodes, edges);
+
+    } catch (err) {
+        console.error("Error loading knowledge graph:", err);
+        showToast("Failed to fetch knowledge graph data", "error");
+        if (emptyState) emptyState.classList.remove("hidden");
+    } finally {
+        if (spinner) spinner.classList.add("hidden");
+    }
+}
+
+function renderVisNetwork(container, rawNodes, rawEdges) {
+    if (typeof vis === 'undefined') {
+        console.error("vis-network library is not loaded.");
+        return;
+    }
+
+    const isDarkMode = document.documentElement.classList.contains('dark');
+    const labelColor = isDarkMode ? '#e2e8f0' : '#1e293b';
+    const edgeColor = isDarkMode ? '#64748b' : '#94a3b8';
+    const edgeHighlight = '#8b5cf6';
+    const edgeLabelBg = isDarkMode ? '#0f172a' : '#ffffff';
+
+    // Format nodes for Vis.js
+    const formattedNodes = rawNodes.map(n => {
+        let bgColor = n.color || '#6366f1';
+        let borderColor = '#818cf8';
+        if (n.group === 'core') {
+            bgColor = '#6366f1';
+            borderColor = '#a5b4fc';
+        } else if (n.group === 'source') {
+            bgColor = '#3b82f6';
+            borderColor = '#93c5fd';
+        } else if (n.group === 'leaf') {
+            bgColor = '#10b981';
+            borderColor = '#6ee7b7';
+        } else {
+            bgColor = '#8b5cf6';
+            borderColor = '#c4b5fd';
+        }
+
+        return {
+            id: n.id,
+            label: n.label,
+            title: `${n.label} (Degree: ${n.degree})`,
+            value: n.size || 20,
+            color: {
+                background: bgColor,
+                border: borderColor,
+                highlight: {
+                    background: '#a855f7',
+                    border: '#d8b4fe'
+                },
+                hover: {
+                    background: '#7c3aed',
+                    border: '#c4b5fd'
+                }
+            },
+            font: {
+                color: labelColor,
+                size: 13,
+                face: 'Plus Jakarta Sans',
+                strokeWidth: 2,
+                strokeColor: isDarkMode ? '#0f172a' : '#ffffff'
+            },
+            shadow: {
+                enabled: true,
+                color: 'rgba(0, 0, 0, 0.25)',
+                size: 8,
+                x: 0,
+                y: 3
+            },
+            raw: n
+        };
+    });
+
+    // Format edges for Vis.js
+    const formattedEdges = rawEdges.map(e => ({
+        id: e.id,
+        from: e.from,
+        to: e.to,
+        label: e.label,
+        title: `${e.from} → ${e.label} → ${e.to}`,
+        arrows: {
+            to: {
+                enabled: true,
+                scaleFactor: 0.7
+            }
+        },
+        color: {
+            color: edgeColor,
+            highlight: edgeHighlight,
+            hover: '#a855f7',
+            opacity: 0.75
+        },
+        font: {
+            color: isDarkMode ? '#94a3b8' : '#64748b',
+            size: 10,
+            face: 'Plus Jakarta Sans',
+            background: edgeLabelBg,
+            strokeWidth: 0
+        },
+        smooth: {
+            type: 'continuous',
+            roundness: 0.25
+        },
+        raw: e
+    }));
+
+    kgVisNodes = new vis.DataSet(formattedNodes);
+    kgVisEdges = new vis.DataSet(formattedEdges);
+
+    const visData = {
+        nodes: kgVisNodes,
+        edges: kgVisEdges
+    };
+
+    const options = {
+        nodes: {
+            shape: 'dot',
+            scaling: {
+                min: 16,
+                max: 36
+            }
+        },
+        edges: {
+            width: 1.5,
+            selectionWidth: 2.5,
+            hoverWidth: 2.5
+        },
+        physics: {
+            enabled: kgPhysicsEnabled,
+            solver: 'forceAtlas2Based',
+            forceAtlas2Based: {
+                gravitationalConstant: -40,
+                centralGravity: 0.015,
+                springLength: 95,
+                springConstant: 0.08,
+                damping: 0.45,
+                avoidOverlap: 0.5
+            },
+            stabilization: {
+                enabled: true,
+                iterations: 150,
+                updateInterval: 25
+            }
+        },
+        interaction: {
+            hover: true,
+            tooltipDelay: 150,
+            navigationButtons: false,
+            keyboard: false,
+            zoomView: true,
+            dragView: true
+        }
+    };
+
+    if (kgNetwork) {
+        kgNetwork.destroy();
+    }
+
+    kgNetwork = new vis.Network(container, visData, options);
+
+    // After stabilization, automatically pause physics to keep layout stable
+    kgNetwork.once('stabilizationIterationsDone', () => {
+        if (kgNetwork && kgPhysicsEnabled) {
+            kgNetwork.setOptions({ physics: { enabled: false } });
+            kgPhysicsEnabled = false;
+            updatePhysicsButtonUI();
+        }
+    });
+
+    // Handle node click event -> Open Inspector Drawer
+    kgNetwork.on('selectNode', (params) => {
+        if (params.nodes && params.nodes.length > 0) {
+            const nodeId = params.nodes[0];
+            const nodeData = kgVisNodes.get(nodeId);
+            if (nodeData) {
+                openKgNodeInspector(nodeData.raw);
+            }
+        }
+    });
+
+    // Handle edge click event -> Show edge details
+    kgNetwork.on('selectEdge', (params) => {
+        if ((!params.nodes || params.nodes.length === 0) && params.edges && params.edges.length > 0) {
+            const edgeId = params.edges[0];
+            const edgeData = kgVisEdges.get(edgeId);
+            if (edgeData) {
+                openKgEdgeInspector(edgeData.raw);
+            }
+        }
+    });
+
+    // Handle background click -> Close Inspector Drawer
+    kgNetwork.on('deselectNode', () => {
+        closeKgInspector();
+    });
+
+    kgNetwork.on('deselectEdge', () => {
+        closeKgInspector();
+    });
+}
+
+function openKgNodeInspector(node) {
+    const drawer = document.getElementById("kg-inspector-drawer");
+    const content = document.getElementById("kg-inspector-content");
+    if (!drawer || !content || !node) return;
+
+    kgSelectedNode = node;
+
+    // Find all connected edges
+    const incoming = (kgData.edges || []).filter(e => e.to === node.id);
+    const outgoing = (kgData.edges || []).filter(e => e.from === node.id);
+
+    let sourcesHtml = '';
+    if (node.sources && node.sources.length > 0) {
+        sourcesHtml = `
+            <div>
+                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Source Documents</label>
+                <div class="flex flex-wrap gap-1.5">
+                    ${node.sources.map(s => `
+                        <span class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/5 font-mono text-[10px]">
+                            <span class="material-symbols-rounded text-xs text-brand-500">description</span>
+                            ${s}
+                        </span>
+                    `).join('')}
+                </div>
+            </div>
+        `;
+    }
+
+    content.innerHTML = `
+        <div>
+            <div class="flex items-center justify-between mb-1">
+                <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-600 dark:text-brand-400 border border-brand-500/20">${node.group}</span>
+                <span class="text-[11px] font-mono text-slate-500">Degree: ${node.degree}</span>
+            </div>
+            <h3 class="text-base font-bold text-slate-900 dark:text-slate-100 font-display break-words">${node.label}</h3>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 text-center">
+            <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/60 dark:border-white/5">
+                <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 block uppercase">Incoming</span>
+                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${node.in_degree}</span>
+            </div>
+            <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/60 dark:border-white/5">
+                <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 block uppercase">Outgoing</span>
+                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${node.out_degree}</span>
+            </div>
+        </div>
+
+        ${sourcesHtml}
+
+        <div>
+            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1.5">Outgoing Relationships (${outgoing.length})</label>
+            <div class="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                ${outgoing.length > 0 ? outgoing.map(e => `
+                    <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/50 dark:border-white/5 text-[11px]">
+                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${e.predicate}]</span>
+                        <span class="text-slate-700 dark:text-slate-300"> → ${e.to}</span>
+                    </div>
+                `).join('') : '<span class="text-slate-400 italic text-[11px]">No outgoing connections</span>'}
+            </div>
+        </div>
+
+        <div>
+            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1.5">Incoming Relationships (${incoming.length})</label>
+            <div class="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                ${incoming.length > 0 ? incoming.map(e => `
+                    <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/50 dark:border-white/5 text-[11px]">
+                        <span class="text-slate-700 dark:text-slate-300">${e.from} → </span>
+                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${e.predicate}]</span>
+                    </div>
+                `).join('') : '<span class="text-slate-400 italic text-[11px]">No incoming connections</span>'}
+            </div>
+        </div>
+    `;
+
+    drawer.classList.remove("translate-x-full");
+}
+
+function openKgEdgeInspector(edge) {
+    const drawer = document.getElementById("kg-inspector-drawer");
+    const content = document.getElementById("kg-inspector-content");
+    if (!drawer || !content || !edge) return;
+
+    kgSelectedNode = { id: edge.from, label: edge.from };
+
+    content.innerHTML = `
+        <div>
+            <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20">Relationship</span>
+            <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100 font-display mt-2 break-words">
+                ${edge.from}
+                <span class="text-brand-500 block font-normal text-xs my-1">-- [ ${edge.predicate} ] --></span>
+                ${edge.to}
+            </h3>
+        </div>
+
+        ${edge.source_doc ? `
+            <div>
+                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Source Document</label>
+                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/5 font-mono text-[11px]">
+                    <span class="material-symbols-rounded text-xs text-brand-500">description</span>
+                    ${edge.source_doc}
+                </span>
+            </div>
+        ` : ''}
+
+        ${edge.snippet ? `
+            <div>
+                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Document Chunk Excerpt</label>
+                <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-white/5 text-[11px] text-slate-600 dark:text-slate-300 font-mono leading-relaxed whitespace-pre-wrap">
+                    ${edge.snippet}
+                </div>
+            </div>
+        ` : ''}
+    `;
+
+    drawer.classList.remove("translate-x-full");
+}
+
+function closeKgInspector() {
+    const drawer = document.getElementById("kg-inspector-drawer");
+    if (drawer) drawer.classList.add("translate-x-full");
+    kgSelectedNode = null;
+}
+
+function filterGraphBySearch(query) {
+    if (!kgNetwork || !kgVisNodes) return;
+    const q = (query || "").trim().toLowerCase();
+    if (!q) {
+        resetGraphCamera();
+        return;
+    }
+
+    const allNodes = kgVisNodes.get();
+    const match = allNodes.find(n => n.label.toLowerCase().includes(q));
+    if (match) {
+        kgNetwork.focus(match.id, {
+            scale: 1.3,
+            animation: { duration: 400, easingFunction: 'easeInOutQuad' }
+        });
+        kgNetwork.selectNodes([match.id]);
+        openKgNodeInspector(match.raw);
+    }
+}
+
+function filterGraphByPredicate(predicate) {
+    if (!kgVisEdges || !kgData) return;
+
+    if (predicate === 'ALL') {
+        kgVisEdges.forEach(e => {
+            kgVisEdges.update({ id: e.id, hidden: false });
+        });
+    } else {
+        kgVisEdges.forEach(e => {
+            const isMatch = (e.raw && e.raw.predicate === predicate);
+            kgVisEdges.update({ id: e.id, hidden: !isMatch });
+        });
+    }
+}
+
+function toggleGraphPhysics() {
+    if (!kgNetwork) return;
+    kgPhysicsEnabled = !kgPhysicsEnabled;
+    kgNetwork.setOptions({ physics: { enabled: kgPhysicsEnabled } });
+    updatePhysicsButtonUI();
+}
+
+function updatePhysicsButtonUI() {
+    const icon = document.getElementById("kg-physics-icon");
+    const btn = document.getElementById("kg-physics-btn");
+    if (!icon || !btn) return;
+
+    if (kgPhysicsEnabled) {
+        icon.textContent = "pause";
+        btn.title = "Pause Layout Physics (Stabilize)";
+    } else {
+        icon.textContent = "play_arrow";
+        btn.title = "Resume Layout Physics";
+    }
+}
+
+function resetGraphCamera() {
+    if (!kgNetwork) return;
+    kgNetwork.fit({
+        animation: {
+            duration: 400,
+            easingFunction: 'easeInOutQuad'
+        }
+    });
+}
+
+function askAgentAboutKgEntity() {
+    if (!kgSelectedNode) return;
+    const entityName = kgSelectedNode.label || kgSelectedNode.id;
+    closeKnowledgeGraphModal();
+
+    const input = document.getElementById("user-input");
+    if (input) {
+        input.value = `Tell me about "${entityName}" and explain its relationships and role based on the ingested documents.`;
+        input.focus();
+    }
+}
+
+// Global escape key listener to close KG modal
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+        const modal = document.getElementById("kg-modal");
+        if (modal && !modal.classList.contains("hidden")) {
+            closeKnowledgeGraphModal();
+        }
+    }
+});
 
 
