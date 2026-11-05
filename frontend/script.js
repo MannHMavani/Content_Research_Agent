@@ -33,6 +33,9 @@ let activeLoadingId = null;
     document.head.appendChild(style);
 })();
 
+let reconnectAttempts = 0;
+const MAX_RECONNECT_ATTEMPTS = 5;
+
 function connectWebSocket() {
     if (chatSocket && (chatSocket.readyState === WebSocket.OPEN || chatSocket.readyState === WebSocket.CONNECTING)) {
         return;
@@ -53,13 +56,41 @@ function connectWebSocket() {
 
     chatSocket.onopen = () => {
         console.log("WebSocket connection established");
+        reconnectAttempts = 0; // Reset counter on successful connection
     };
 
-    chatSocket.onclose = (event) => {
+    chatSocket.onclose = async (event) => {
         console.log("WebSocket connection closed, code =", event.code, "reason =", event.reason);
-        // Do not reconnect on auth violations (HTTP status mapped to 1008 policy violation)
-        if (event.code !== 1008) {
-            setTimeout(connectWebSocket, 3000);
+
+        // Immediate exit if closed due to explicit policy violation
+        if (event.code === 1008 || event.code === 4001) {
+            console.warn("WebSocket closed due to policy violation or missing identity.");
+            return;
+        }
+
+        // Check if user session is still valid before attempting reconnection
+        try {
+            const authCheck = await fetch(`${API_URL}/auth/me`);
+            if (!authCheck.ok) {
+                console.warn("Session expired or invalid (HTTP " + authCheck.status + "). Showing login overlay and halting reconnect.");
+                const loginOverlay = document.getElementById('login-overlay');
+                if (loginOverlay) loginOverlay.classList.remove('hidden');
+                const userProfile = document.getElementById('user-profile');
+                if (userProfile) userProfile.classList.add('hidden');
+                return;
+            }
+        } catch (err) {
+            console.error("Auth check failed during WS reconnect:", err);
+        }
+
+        // Limit maximum reconnection attempts with backoff
+        if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+            reconnectAttempts++;
+            const delay = Math.min(3000 * reconnectAttempts, 15000);
+            console.log(`Reconnecting WebSocket in ${delay / 1000}s (attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`);
+            setTimeout(connectWebSocket, delay);
+        } else {
+            console.warn("Max WebSocket reconnection attempts reached. Halting automatic reconnect.");
         }
     };
 
@@ -947,19 +978,19 @@ function appendBotStreamMessage(id) {
     const history = document.getElementById("chat-history");
     const div = document.createElement("div");
     div.id = id;
-    div.className = "flex gap-4 max-w-4xl mx-auto";
+    div.className = "flex gap-4 max-w-5xl mx-auto";
     div.innerHTML = `
-        <div class="w-9 h-9 rounded-xl bg-brand-500/10 border border-brand-500/20 text-brand-400 flex items-center justify-center flex-shrink-0 shadow-md">
+        <div class="w-9 h-9 rounded-xl bg-brand-500/10 border border-brand-500/20 text-brand-500 dark:text-brand-400 flex items-center justify-center flex-shrink-0 shadow-md">
             <span class="material-symbols-rounded text-lg">terminal</span>
         </div>
-        <div class="flex-1 min-w-0 max-w-3xl">
-            <div class="message-content glass-card border border-white/5 text-slate-200 w-full overflow-hidden px-5 py-4 rounded-2xl rounded-tl-none text-[13px] leading-relaxed prose prose-p:my-1 prose-ul:my-1 break-words">
+        <div class="flex-1 min-w-0 max-w-4xl">
+            <div class="message-content glass-card border border-slate-200/80 dark:border-white/5 text-slate-800 dark:text-slate-200 w-full overflow-hidden px-6 py-5 rounded-2xl rounded-tl-none text-[13.5px] leading-relaxed prose prose-p:my-1.5 prose-ul:my-1 break-words">
                 <p></p>
             </div>
             <div class="action-panel flex justify-end mt-2 hidden">
-                <button class="download-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-400 bg-white/5 hover:bg-white/10 border border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
+                <button class="download-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
                         title="Download as Markdown">
-                    <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-400 transition">download</span>
+                    <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">download</span>
                     Download Report
                 </button>
             </div>
@@ -1027,6 +1058,50 @@ function updateBotStreamMessage(id, text, isDone = false) {
     }
 }
 
+function formatTableCellContent(html) {
+    if (!html || !html.includes("<table")) return html;
+    
+    // Normalize every table cell so bullets, spacing, and paragraphs are 100% consistent
+    return html.replace(/<td\b([^>]*)>([\s\S]*?)<\/td>/gi, (match, attrs, content) => {
+        let trimmed = content.trim();
+        // Remove leading or trailing <br> tags that cause empty gaps
+        trimmed = trimmed.replace(/^(?:<br\s*\/?>\s*)+|(?:<br\s*\/?>\s*)+$/gi, '');
+        // Collapse multiple consecutive <br> tags into a single clean separator
+        trimmed = trimmed.replace(/(?:<br\s*\/?>\s*)+/gi, '<br>');
+
+        // If the cell contains bullet markers (• or &bull;)
+        if (trimmed.includes('•') || trimmed.includes('&bull;')) {
+            const items = trimmed
+                .split(/<br\s*\/?>|\n/)
+                .map(item => item.trim())
+                .filter(item => item.length > 0);
+
+            const listItems = items.map(item => {
+                const cleanItem = item.replace(/^(?:&bull;|•|[-*])\s*/, '').trim();
+                return `<li class="table-cell-item">${cleanItem}</li>`;
+            }).join('');
+
+            return `<td${attrs}><ul class="table-cell-list">${listItems}</ul></td>`;
+        }
+
+        return `<td${attrs}><div class="table-cell-text">${trimmed}</div></td>`;
+    });
+}
+
+function renderMarkdownWithTables(text) {
+    if (!text) return "";
+    let html = marked.parse(text);
+    if (html.includes("<table")) {
+        // 1. Format cell content into semantic bullet lists and uniform text
+        html = formatTableCellContent(html);
+        // 2. Wrap the entire table in our responsive card container
+        html = html.replace(/<table(?:\s+[^>]*)?>[\s\S]*?<\/table>/gi, (match) => {
+            return `<div class="table-responsive-wrapper">${match}</div>`;
+        });
+    }
+    return html;
+}
+
 function renderStreamContent(div, text, isDone) {
     const messageContentDiv = div.querySelector(".message-content");
     const actionPanel = div.querySelector(".action-panel");
@@ -1035,7 +1110,17 @@ function renderStreamContent(div, text, isDone) {
     const processedText = prepareMarkdownText(text);
 
     if (isDone) {
-        messageContentDiv.innerHTML = marked.parse(processedText || "*(Empty response)*");
+        messageContentDiv.innerHTML = renderMarkdownWithTables(processedText || "*(Empty response)*");
+
+        // Ensure any dynamically created tables are wrapped if marked streaming split them
+        messageContentDiv.querySelectorAll("table").forEach(table => {
+            if (!table.parentElement.classList.contains("table-responsive-wrapper")) {
+                const wrap = document.createElement("div");
+                wrap.className = "table-responsive-wrapper";
+                table.parentNode.insertBefore(wrap, table);
+                wrap.appendChild(table);
+            }
+        });
 
         // Attach interactive styling and lightbox modal click handler to any rendered <img> elements
         messageContentDiv.querySelectorAll("img").forEach(img => {
@@ -1057,7 +1142,7 @@ function renderStreamContent(div, text, isDone) {
         }
     } else {
         if (processedText) {
-            let parsedHtml = marked.parse(processedText);
+            let parsedHtml = renderMarkdownWithTables(processedText);
             // Append inline cursor safely before closing tag
             if (parsedHtml.includes("</p>")) {
                 parsedHtml = parsedHtml.replace(/<\/p>$/, '<span class="stream-cursor"></span></p>');
@@ -1082,8 +1167,15 @@ function prepareMarkdownText(text) {
     if (!text) return "";
     
     let cleaned = text;
-    
-    // Check if there is text outside <think>...</think>
+
+    // 1. Normalize Unicode typography & invisible characters that cause awkward gaps/spacing
+    cleaned = cleaned
+        .replace(/[\u202f\u00a0]/g, " ")   // Narrow no-break & non-breaking spaces -> standard space
+        .replace(/[\u2010\u2011]/g, "-")   // Non-breaking hyphens -> standard hyphen
+        .replace(/\u2013/g, "-")           // En-dash -> standard hyphen
+        .replace(/\u200b/g, "");           // Zero-width space -> remove
+
+    // 2. Check if there is text outside <think>...</think>
     const withoutThink = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/<think>[\s\S]*$/gi, "").trim();
     
     if (withoutThink.length > 0) {
@@ -1141,24 +1233,24 @@ function appendMessage(role, text) {
     const isBot = role === "bot";
     const div = document.createElement("div");
 
-    div.className = `msg-animate flex gap-4 max-w-4xl mx-auto ${isBot ? "" : "flex-row-reverse"}`;
+    div.className = `msg-animate flex gap-4 max-w-5xl mx-auto ${isBot ? "" : "flex-row-reverse"}`;
     
     const processedText = isBot ? prepareMarkdownText(text) : text;
-    const contentHtml = isBot ? marked.parse(processedText) : text.replace(/\n/g, '<br>');
+    const contentHtml = isBot ? renderMarkdownWithTables(processedText) : text.replace(/\n/g, '<br>');
 
     div.innerHTML = `
-        <div class="w-9 h-9 rounded-xl ${isBot ? "bg-brand-500/10 border border-brand-500/20 text-brand-400" : "bg-slate-800 border border-white/5 text-slate-300"} flex items-center justify-center flex-shrink-0 shadow-md">
+        <div class="w-9 h-9 rounded-xl ${isBot ? "bg-brand-500/10 border border-brand-500/20 text-brand-500 dark:text-brand-400" : "bg-slate-800 border border-white/5 text-slate-300"} flex items-center justify-center flex-shrink-0 shadow-md">
             <span class="material-symbols-rounded text-lg">${isBot ? "terminal" : "person"}</span>
         </div>
-        <div class="${isBot ? "flex-1 min-w-0" : ""} max-w-3xl">
-            <div class="${isBot ? "glass-card border border-white/5 text-slate-200 w-full overflow-hidden" : "bg-gradient-to-r from-brand-600 to-indigo-600 text-white shadow-xl shadow-brand-600/10 w-fit ml-auto"} px-5 py-4 rounded-2xl ${isBot ? "rounded-tl-none" : "rounded-tr-none"} text-[13px] leading-relaxed prose prose-p:my-1 prose-ul:my-1 break-words">
+        <div class="${isBot ? "flex-1 min-w-0" : ""} max-w-4xl">
+            <div class="${isBot ? "glass-card border border-slate-200/80 dark:border-white/5 text-slate-800 dark:text-slate-200 w-full overflow-hidden" : "bg-gradient-to-r from-brand-600 to-indigo-600 text-white shadow-xl shadow-brand-600/10 w-fit ml-auto"} px-6 py-5 rounded-2xl ${isBot ? "rounded-tl-none" : "rounded-tr-none"} text-[13.5px] leading-relaxed prose prose-p:my-1.5 prose-ul:my-1 break-words">
                 ${contentHtml}
             </div>
             ${isBot ? `
                 <div class="flex justify-end mt-2">
-                    <button class="download-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-400 bg-white/5 hover:bg-white/10 border border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
+                    <button class="download-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
                             title="Download as Markdown">
-                        <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-400 transition">download</span>
+                        <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">download</span>
                         Download Report
                     </button>
                 </div>
@@ -1190,17 +1282,17 @@ function appendLoading() {
     const id = "loading-" + Date.now();
     const div = document.createElement("div");
     div.id = id;
-    div.className = "msg-animate flex gap-4 max-w-4xl mx-auto";
+    div.className = "msg-animate flex gap-4 max-w-5xl mx-auto";
     div.innerHTML = `
-        <div class="w-9 h-9 rounded-xl bg-brand-500/10 border border-brand-500/20 text-brand-400 flex items-center justify-center flex-shrink-0">
+        <div class="w-9 h-9 rounded-xl bg-brand-500/10 border border-brand-500/20 text-brand-500 dark:text-brand-400 flex items-center justify-center flex-shrink-0">
             <span class="material-symbols-rounded text-lg">terminal</span>
         </div>
-        <div class="glass-card px-5 py-4 rounded-2xl rounded-tl-none border border-white/5 flex items-center gap-2">
-            <span class="text-xs text-slate-400 font-bold uppercase tracking-wider">Analyzing</span>
+        <div class="glass-card px-5 py-4 rounded-2xl rounded-tl-none border border-slate-200/80 dark:border-white/5 flex items-center gap-2">
+            <span class="text-xs text-slate-500 dark:text-slate-400 font-bold uppercase tracking-wider">Analyzing</span>
             <div class="flex gap-1.5">
-                <div class="w-1.5 h-1.5 bg-brand-400 rounded-full animate-bounce"></div>
-                <div class="w-1.5 h-1.5 bg-brand-400 rounded-full animate-bounce" style="animation-delay: 0.1s"></div>
-                <div class="w-1.5 h-1.5 bg-brand-400 rounded-full animate-bounce" style="animation-delay: 0.2s"></div>
+                <div class="w-1.5 h-1.5 bg-brand-500 rounded-full animate-bounce"></div>
+                <div class="w-1.5 h-1.5 bg-brand-500 rounded-full animate-bounce" style="animation-delay: 0.1s"></div>
+                <div class="w-1.5 h-1.5 bg-brand-500 rounded-full animate-bounce" style="animation-delay: 0.2s"></div>
             </div>
         </div>
     `;
