@@ -5,9 +5,18 @@ import logging
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Path, Depends, BackgroundTasks
 from typing import Optional
 from backend.config.settings import settings
-from backend.schemas.api_models import PasteRequest, StandardResponse
+from backend.schemas.api_models import (
+    PasteRequest,
+    UrlIngestRequest,
+    YouTubeIngestRequest,
+    GitHubIngestRequest,
+    StandardResponse
+)
 from backend.utils.responses import success_response
 from backend.services.ingestion import process_document, process_document_background, reset_database
+from backend.services.extractors.web_extractor import extract_web_article
+from backend.services.extractors.youtube_extractor import extract_youtube_transcript
+from backend.services.extractors.github_extractor import extract_github_repo_docs
 from backend.utils.dependencies import get_current_user
 from backend.database.database import (
     verify_conversation_owner,
@@ -182,6 +191,111 @@ async def paste_content(
         if os.path.exists(file_path): 
             os.remove(file_path)
         raise HTTPException(status_code=500, detail=str(e))
+
+@router.post("/url", response_model=StandardResponse)
+async def ingest_url(
+    request: UrlIngestRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user)
+):
+    """Scrapes a public web article or documentation page and enqueues it for indexing."""
+    workspace_id = get_workspace_id(current_user)
+    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+
+    clean_filename, file_path = await extract_web_article(request.url)
+    try:
+        task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
+        background_tasks.add_task(
+            process_document_background,
+            task_id,
+            file_path,
+            workspace_id,
+            request.conversation_id
+        )
+        return success_response(
+            message="Web article scraped and queued for indexing",
+            data={
+                "task_id": task_id,
+                "filename": clean_filename,
+                "status": "PENDING"
+            }
+        )
+    except Exception as e:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        logger.exception("Failed to enqueue web article %s", clean_filename)
+        raise HTTPException(status_code=500, detail="Failed to enqueue web article for processing.")
+
+@router.post("/youtube", response_model=StandardResponse)
+async def ingest_youtube(
+    request: YouTubeIngestRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user)
+):
+    """Extracts transcript from a YouTube video and enqueues it for indexing."""
+    workspace_id = get_workspace_id(current_user)
+    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+
+    clean_filename, file_path = await extract_youtube_transcript(request.url)
+    try:
+        task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
+        background_tasks.add_task(
+            process_document_background,
+            task_id,
+            file_path,
+            workspace_id,
+            request.conversation_id
+        )
+        return success_response(
+            message="YouTube transcript extracted and queued for indexing",
+            data={
+                "task_id": task_id,
+                "filename": clean_filename,
+                "status": "PENDING"
+            }
+        )
+    except Exception as e:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        logger.exception("Failed to enqueue YouTube transcript %s", clean_filename)
+        raise HTTPException(status_code=500, detail="Failed to enqueue YouTube transcript for processing.")
+
+@router.post("/github", response_model=StandardResponse)
+async def ingest_github(
+    request: GitHubIngestRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user)
+):
+    """Ingests documentation, README, and tree structure from a public GitHub repository."""
+    workspace_id = get_workspace_id(current_user)
+    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+
+    clean_filename, file_path = await extract_github_repo_docs(request.url)
+    try:
+        task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
+        background_tasks.add_task(
+            process_document_background,
+            task_id,
+            file_path,
+            workspace_id,
+            request.conversation_id
+        )
+        return success_response(
+            message="GitHub repository documentation queued for indexing",
+            data={
+                "task_id": task_id,
+                "filename": clean_filename,
+                "status": "PENDING"
+            }
+        )
+    except Exception as e:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        logger.exception("Failed to enqueue GitHub repository %s", clean_filename)
+        raise HTTPException(status_code=500, detail="Failed to enqueue GitHub repository for processing.")
 
 @router.get("/status/{task_id}", response_model=StandardResponse)
 async def get_task_status(task_id: int, current_user: dict = Depends(get_current_user)):

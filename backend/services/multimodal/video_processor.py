@@ -103,6 +103,7 @@ def process_video_file(file_path: str) -> list:
             relative_frame_url = f"/storage/extracted_frames/{quote(os.path.basename(frame_path))}"
             content_text = (
                 f"Video Visual Frame ({filename}) at [{timestamp_str}]:\n"
+                f"Frame Image URL: {relative_frame_url}\n"
                 f"Visual Scene Description: \"{caption}\""
             )
             
