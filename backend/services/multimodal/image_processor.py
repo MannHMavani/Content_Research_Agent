@@ -180,27 +180,3 @@ def process_image_file(file_path: str) -> list:
     }
     
     return [doc_chunk]
-        
-    # 3. Format detailed content text for search indexing
-    content_text = (
-        f"Image Analysis File: {filename}\n"
-        f"Visual Description: {description}\n"
-        f"Format: {img_format} ({mode}), Dimensions: {width}x{height} pixels, Size: {file_size_kb} KB.\n"
-    )
-    
-    # 4. Construct chunk
-    doc_chunk = {
-        "content": content_text,
-        "metadata": {
-            "source": file_path,
-            "filename": filename,
-            "media_type": "image",
-            "dimensions": f"{width}x{height}",
-            "file_size_kb": file_size_kb,
-            "format": img_format or "Unknown",
-            "caption": description[:100] + "..." if len(description) > 100 else description,
-            "vqa_analysis": description
-        }
-    }
-    
-    return [doc_chunk]
