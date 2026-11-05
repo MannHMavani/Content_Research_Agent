@@ -1008,20 +1008,23 @@
             <div class="max-w-5xl mx-auto space-y-4">
                 
                 <!-- Quick Mode Toggle Tabs -->
-                <div class="flex items-center justify-center gap-2 overflow-x-auto py-1.5 no-scrollbar bg-slate-200/70 dark:bg-slate-900/60 border border-slate-300/30 dark:border-white/5 rounded-full px-2 max-w-xl mx-auto backdrop-blur-md transition-colors duration-300">
-                    <button onclick="setMode('chat')" class="mode-btn active group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 bg-brand-600 text-white shadow-md" data-mode="chat">
+                <div class="flex items-center justify-center gap-1.5 overflow-x-auto py-1.5 no-scrollbar bg-slate-200/70 dark:bg-slate-900/60 border border-slate-300/30 dark:border-white/5 rounded-full px-2 max-w-2xl mx-auto backdrop-blur-md transition-colors duration-300">
+                    <button onclick="setMode('chat')" class="mode-btn active group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 bg-brand-600 text-white shadow-md" data-mode="chat">
                         <span class="material-symbols-rounded text-sm">auto_awesome</span> Auto
                     </button>
-                    <button onclick="setMode('summarize')" class="mode-btn group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="summarize">
+                    <button onclick="setMode('deep_research')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="deep_research">
+                        <span class="material-symbols-rounded text-sm text-indigo-500 dark:text-indigo-400">troubleshoot</span> Deep Research
+                    </button>
+                    <button onclick="setMode('summarize')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="summarize">
                         <span class="material-symbols-rounded text-sm">short_text</span> Summarize
                     </button>
-                    <button onclick="setMode('compare')" class="mode-btn group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="compare">
+                    <button onclick="setMode('compare')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="compare">
                         <span class="material-symbols-rounded text-sm">balance</span> Compare
                     </button>
-                    <button onclick="setMode('extract')" class="mode-btn group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="extract">
+                    <button onclick="setMode('extract')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="extract">
                         <span class="material-symbols-rounded text-sm">pivot_table_chart</span> Extract
                     </button>
-                    <button onclick="setMode('insight')" class="mode-btn group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="insight">
+                    <button onclick="setMode('insight')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="insight">
                         <span class="material-symbols-rounded text-sm">emoji_objects</span> Insights
                     </button>
                 </div>

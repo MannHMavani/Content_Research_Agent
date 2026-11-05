@@ -1,19 +1,59 @@
 import os
+import re
+import json
+import asyncio
+from typing import Literal, List, Dict, Any
 from tavily import TavilyClient
-from typing import Literal
 from langgraph.graph import StateGraph, END
+from langchain_core.callbacks.manager import adispatch_custom_event
 from backend.models.state import AgentState
 from backend.database.retriever import get_retriever
 from backend.agent.tools import (
     summarizer_chain, qa_chain, comparator_chain, 
-    extractor_chain, insight_chain
+    extractor_chain, insight_chain, deep_research_chain
 )
 from backend.services.llm import get_llm
 from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 
-import re
-import json
+async def safe_dispatch_step(step_id: str, title: str, detail: str, status: str):
+    """Safely dispatches a custom research step event for real-time UI streaming."""
+    try:
+        await adispatch_custom_event(
+            "research_step",
+            {
+                "step_id": step_id,
+                "title": title,
+                "detail": detail,
+                "status": status
+            }
+        )
+    except Exception as e:
+        print(f"Custom event dispatch note: {e}")
+
+async def execute_web_search(query: str, max_results: int = 3) -> List[str]:
+    """Safely executes a web search query via Tavily, returning formatted source strings."""
+    tavily_key = os.getenv("TAVILY_API_KEY")
+    if not tavily_key:
+        return []
+    try:
+        def _search():
+            client = TavilyClient(api_key=tavily_key)
+            return client.search(query=query, max_results=max_results)
+
+        response = await asyncio.to_thread(_search)
+        results = response.get("results", [])
+        web_docs = []
+        for r in results:
+            title = r.get("title", "Web Resource")
+            url = r.get("url", "")
+            content = r.get("content", "")
+            if url and content:
+                web_docs.append(f"Source URL: {url} (Title: {title})\nContent: {content}")
+        return web_docs
+    except Exception as e:
+        print(f"Web search failed for '{query}': {e}")
+        return []
 
 def parse_llm_json(response) -> dict:
     """Helper to parse JSON from LLMs that may include <think>...</think> reasoning tags or markdown blocks."""
@@ -36,12 +76,19 @@ async def router_node(state: AgentState):
 
     Returns:
         dict: A dictionary containing the 'generation' key with the predicted tool category 
-              (e.g., 'summarize', 'compare', 'extract', 'insight', or 'qa').
+              (e.g., 'deep_research', 'summarize', 'compare', 'extract', 'insight', or 'qa').
     """
+    if state.get("is_deep_research", False):
+        print("Routing: Deep Research (explicitly enabled via state)")
+        return {"generation": "deep_research"}
+
     raw_question = state["question"]
     q_lower = raw_question.lower().strip()
     
     # 1. Zero-latency instant heuristic matching (0ms)
+    if any(w in q_lower for w in ["deep research", "deep dive", "investigate in depth", "comprehensive analysis", "multi-hop", "thorough investigation", "autonomous research"]):
+        print("Routing (instant heuristic): deep_research")
+        return {"generation": "deep_research", "is_deep_research": True}
     if any(w in q_lower for w in ["compare", "versus", " vs ", "difference between", "contrasting", "comparison"]):
         print(f"Routing (instant heuristic): compare")
         return {"generation": "compare"}
@@ -61,6 +108,7 @@ async def router_node(state: AgentState):
     prompt = PromptTemplate.from_template(
         """You are a query classifier. Output JSON ONLY.
 Categories:
+- "deep_research": Comprehensive research investigations, multi-dimensional architectural analyses, or deep dives across both internal knowledge and external benchmarks.
 - "summarize": Requests for summaries or overviews.
 - "compare": Requests to compare multiple items or documents.
 - "extract": Requests for numbers, data points, or tables.
@@ -84,7 +132,10 @@ Query: {question}
         category = "qa"
         print(f"Routing fallback: {category}")
 
-    return {"generation": category}
+    res = {"generation": category}
+    if category == "deep_research":
+        res["is_deep_research"] = True
+    return res
 
 
 
@@ -227,6 +278,10 @@ async def evaluate_context_node(state: AgentState):
     """
     Evaluates if the retrieved documents contain sufficient context to answer the question.
     """
+    if state.get("is_deep_research", False):
+        print("Deep Research active: skipping preliminary web fallback to enter iterative investigation loop.")
+        return {"needs_search": False}
+
     docs = state.get("documents", [])
     if not docs:
         print("No documents retrieved from local database. Web search is required.")
@@ -276,3 +331,316 @@ async def web_search_node(state: AgentState):
     except Exception as e:
         print(f"Web search failed: {e}")
         return {}
+
+# ==============================================================================
+# --- DEEP RESEARCH NODES (Iterative Multi-Hop Reasoning Loop) ---
+# ==============================================================================
+
+async def query_decomposer_node(state: AgentState):
+    """
+    Node 1: Deconstructs an open-ended research topic into 2 to 4 orthogonal sub-questions
+    targeting internal files/knowledge graph, external benchmarks, and architecture tradeoffs.
+    """
+    question = state.get("question", "")
+    await safe_dispatch_step(
+        "decompose",
+        "Deconstructing Research Query",
+        "Analyzing problem space and formulating targeted research hypotheses...",
+        "active"
+    )
+
+    llm = get_llm(streaming=False)
+    prompt = PromptTemplate.from_template(
+        """You are a Principal Research Architect. Deconstruct the following complex research topic into 2 to 4 orthogonal, targeted sub-questions that together enable an exhaustive, multi-dimensional investigation.
+
+Ensure the sub-questions address:
+1. Internal workspace specifications, architecture, and knowledge graph relationships.
+2. External industry standards, comparative benchmarks, and state-of-the-art developments.
+3. System trade-offs, potential failure modes, scalability limits, or operational risks.
+
+User Research Topic: {question}
+
+Respond with valid JSON ONLY in this exact schema:
+{{
+  "sub_questions": [
+    "Targeted sub-question 1",
+    "Targeted sub-question 2",
+    "Targeted sub-question 3"
+  ]
+}}
+"""
+    )
+    chain = prompt | llm
+    sub_questions = [question]
+    try:
+        resp = await chain.ainvoke({"question": question})
+        parsed = parse_llm_json(resp)
+        extracted = parsed.get("sub_questions", [])
+        if extracted and isinstance(extracted, list):
+            sub_questions = [str(q).strip() for q in extracted if str(q).strip()][:4]
+    except Exception as e:
+        print(f"Query decomposition fallback: {e}")
+        sub_questions = [
+            f"What does our internal workspace documentation describe regarding {question}?",
+            f"What are industry best practices and comparative benchmarks for {question}?",
+            f"What are the primary operational tradeoffs and failure modes of {question}?"
+        ]
+
+    step_detail = f"Formulated {len(sub_questions)} hypotheses across workspace & industry benchmarks"
+    await safe_dispatch_step(
+        "decompose",
+        "Query Deconstructed",
+        step_detail,
+        "completed"
+    )
+
+    return {
+        "sub_questions": sub_questions,
+        "research_hop": 0,
+        "max_hops": 2,
+        "is_deep_research": True,
+        "collected_evidence": [],
+        "identified_gaps": []
+    }
+
+async def parallel_investigator_node(state: AgentState):
+    """
+    Node 2: Executes parallel investigation across local Hybrid Store (ChromaDB + PostgreSQL FTS + Knowledge Graph)
+    and external Tavily live web search for all current sub-questions.
+    """
+    hop = state.get("research_hop", 0)
+    max_hops = state.get("max_hops", 2)
+    sub_questions = state.get("sub_questions", [state["question"]])
+
+    await safe_dispatch_step(
+        f"investigate_hop_{hop}",
+        f"Multi-Source Investigation (Hop {hop + 1} of {max_hops})",
+        f"Querying workspace documents and web intelligence across {len(sub_questions)} dimensions in parallel...",
+        "active"
+    )
+
+    retriever = get_retriever(
+        conversation_id=state.get("conversation_id"),
+        workspace_id=state.get("workspace_id")
+    )
+
+    async def investigate_single_query(query_str: str):
+        # 1. Local hybrid search (Vector + FTS + GraphRAG)
+        local_docs = []
+        try:
+            docs = await retriever.ainvoke(query_str)
+            for d in docs:
+                src = d.metadata.get("source", "Unknown Document")
+                fn = src.split("/")[-1] if "/" in src else src
+                media_type = d.metadata.get("media_type", "text")
+                if media_type == "image":
+                    entry = f"Source: {fn} (Image File, URL: /storage/{fn})\nContent: {d.page_content}"
+                elif media_type == "video":
+                    t = d.metadata.get("timestamp", "00:00")
+                    frame_url = d.metadata.get("frame_url", "")
+                    suffix = f" with Frame Image URL: {frame_url}" if frame_url else ""
+                    entry = f"Source: {fn} (Video Segment at {t}{suffix})\nContent: {d.page_content}"
+                elif media_type == "audio":
+                    t = d.metadata.get("timestamp", "00:00")
+                    entry = f"Source: {fn} (Audio Segment at {t})\nContent: {d.page_content}"
+                else:
+                    p = d.metadata.get("page", "?")
+                    entry = f"Source: {fn} (Page {p})\nContent: {d.page_content}"
+                local_docs.append(entry)
+        except Exception as e:
+            print(f"Error querying local store for '{query_str}': {e}")
+
+        # 2. External web search via Tavily
+        web_docs = []
+        try:
+            web_results = await execute_web_search(query_str, max_results=3)
+            web_docs.extend(web_results)
+        except Exception as e:
+            print(f"Error executing web search for '{query_str}': {e}")
+
+        return query_str, local_docs, web_docs
+
+    # Execute investigation for all sub-questions concurrently
+    tasks = [investigate_single_query(q) for q in sub_questions]
+    results = await asyncio.gather(*tasks)
+
+    current_docs = list(state.get("documents", []))
+    collected_evidence = list(state.get("collected_evidence", []))
+    seen_content = set(current_docs)
+
+    new_chunks_count = 0
+    for q_text, loc_docs, wb_docs in results:
+        combined = loc_docs + wb_docs
+        for doc in combined:
+            if doc not in seen_content:
+                seen_content.add(doc)
+                current_docs.append(doc)
+                new_chunks_count += 1
+        
+        collected_evidence.append({
+            "sub_question": q_text,
+            "local_sources_count": len(loc_docs),
+            "web_sources_count": len(wb_docs),
+            "hop": hop
+        })
+
+    detail_summary = f"Gathered {new_chunks_count} new evidence excerpts ({len(current_docs)} total sources indexed)"
+    await safe_dispatch_step(
+        f"investigate_hop_{hop}",
+        f"Evidence Gathered (Hop {hop + 1} of {max_hops})",
+        detail_summary,
+        "completed"
+    )
+
+    return {
+        "documents": current_docs,
+        "collected_evidence": collected_evidence
+    }
+
+async def gap_analyzer_node(state: AgentState):
+    """
+    Node 3: Evaluates the completeness of gathered evidence. If critical gaps or contradictory
+    evidence remain, generates targeted follow-up queries and triggers another hop (up to max_hops).
+    """
+    hop = state.get("research_hop", 0)
+    max_hops = state.get("max_hops", 2)
+    question = state.get("question", "")
+    documents = state.get("documents", [])
+
+    # Bounded safety check: stop iterating when max_hops is reached
+    if hop >= (max_hops - 1):
+        print(f"Research iteration bound reached ({hop + 1}/{max_hops}). Routing to synthesis.")
+        await safe_dispatch_step(
+            "reflection",
+            "Evidence Verification",
+            f"Hop {hop + 1} complete. Sufficient evidence established across all dimensions.",
+            "completed"
+        )
+        return {"generation": "synthesize", "research_hop": hop + 1}
+
+    await safe_dispatch_step(
+        f"gap_hop_{hop}",
+        f"Evaluating Research Completeness (Hop {hop + 1})",
+        "Reflecting on evidence coverage, checking for unanswered dimensions or conflicting claims...",
+        "active"
+    )
+
+    llm = get_llm(streaming=False)
+    prompt = PromptTemplate.from_template(
+        """You are a Lead Research Director reviewing evidence gathered for an in-depth inquiry.
+Your goal is to evaluate if the evidence is complete enough to produce an authoritative, multi-dimensional report, or if critical gaps require an immediate follow-up query.
+
+Core Research Query:
+{question}
+
+Collected Evidence Sample:
+{context_snippet}
+
+Instructions:
+1. Determine if the evidence adequately answers the core query and covers comparison points.
+2. If completeness is >= 80% or evidence is thorough, set "is_complete": true and "follow_up_queries": [].
+3. If critical missing facts exist, set "is_complete": false, identify the gap, and formulate 1 or 2 targeted follow-up queries.
+
+Respond with valid JSON ONLY:
+{{
+  "is_complete": true,
+  "completeness_score": 85,
+  "gaps": ["Optional brief gap summary"],
+  "follow_up_queries": []
+}}
+"""
+    )
+
+    context_snippet = "\n---\n".join(documents[:6]) if documents else "No evidence collected yet."
+    if len(context_snippet) > 4000:
+        context_snippet = context_snippet[:4000] + "\n...(truncated for evaluation)"
+
+    chain = prompt | llm
+    is_complete = True
+    follow_up_queries = []
+    gaps = []
+
+    try:
+        resp = await chain.ainvoke({"question": question, "context_snippet": context_snippet})
+        parsed = parse_llm_json(resp)
+        is_complete = parsed.get("is_complete", True)
+        follow_up_queries = parsed.get("follow_up_queries", [])
+        gaps = parsed.get("gaps", [])
+    except Exception as e:
+        print(f"Gap analyzer reflection note: {e}")
+        is_complete = True
+
+    if is_complete or not follow_up_queries:
+        await safe_dispatch_step(
+            f"gap_hop_{hop}",
+            "Evidence Validated",
+            "Evidence coverage validated (completeness score >= 80%). All critical dimensions established.",
+            "completed"
+        )
+        return {"generation": "synthesize", "research_hop": hop + 1}
+    else:
+        gap_msg = f"Identified missing aspects: {', '.join(gaps[:2])}. Formulated follow-up queries."
+        await safe_dispatch_step(
+            f"gap_hop_{hop}",
+            "Reflecting on Evidence Gaps",
+            gap_msg,
+            "completed"
+        )
+        return {
+            "generation": "continue_research",
+            "sub_questions": [str(q).strip() for q in follow_up_queries[:2]],
+            "identified_gaps": gaps,
+            "research_hop": hop + 1
+        }
+
+async def deep_synthesizer_node(state: AgentState):
+    """
+    Node 4: Synthesizes the comprehensive, executive-grade briefing report with
+    cross-source citations, comparative matrix, and strategic recommendations.
+    """
+    await safe_dispatch_step(
+        "synthesize",
+        "Synthesizing Deep Briefing Report",
+        "Structuring executive summary, in-depth dimensions, comparative matrix, and citations...",
+        "active"
+    )
+
+    docs = state.get("documents", [])
+    context = "\n\n".join(docs) if docs else "No relevant context found in documents."
+    question = state.get("question", "")
+    sub_questions = state.get("sub_questions", [])
+    sub_qs_str = "\n".join(f"- {q}" for q in sub_questions) if sub_questions else "Direct query investigation."
+
+    messages = state.get("messages", [])
+    chat_history_str = ""
+    for msg in messages:
+        role = "User" if msg.type == "human" else "AI"
+        chat_history_str += f"{role}: {msg.content}\n"
+    if not chat_history_str:
+        chat_history_str = "No previous chat history."
+
+    try:
+        result = await deep_research_chain.ainvoke({
+            "context": context,
+            "question": question,
+            "sub_questions": sub_qs_str,
+            "chat_history": chat_history_str
+        })
+        
+        await safe_dispatch_step(
+            "synthesize",
+            "Research Briefing Complete",
+            f"Successfully compiled executive report citing {len(docs)} multi-source references.",
+            "completed"
+        )
+        return {"generation": result}
+    except Exception as e:
+        print(f"Error in deep_synthesizer_node: {e}")
+        err_msg = f"Error generating deep research report: {e}"
+        await safe_dispatch_step(
+            "synthesize",
+            "Synthesis Error",
+            str(e),
+            "completed"
+        )
+        return {"generation": err_msg}

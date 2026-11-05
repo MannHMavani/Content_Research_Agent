@@ -38,9 +38,11 @@ class ChatRequest(BaseModel):
     Attributes:
         message (str): The user's natural language query or command.
         conversation_id (int, optional): The ID of the conversation to append to.
+        mode (str, optional): Explicit processing mode (e.g., 'deep_research', 'summarize', 'compare', 'extract', 'insight').
     """
     message: str
     conversation_id: Optional[int] = None
+    mode: Optional[str] = None
 
 class CreateConversationRequest(BaseModel):
     title: str = "New Chat"
