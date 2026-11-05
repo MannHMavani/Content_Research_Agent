@@ -47,3 +47,15 @@ class CreateConversationRequest(BaseModel):
 
 class RenameConversationRequest(BaseModel):
     title: str
+
+class UrlIngestRequest(BaseModel):
+    url: str
+    conversation_id: Optional[int] = None
+
+class YouTubeIngestRequest(BaseModel):
+    url: str
+    conversation_id: Optional[int] = None
+
+class GitHubIngestRequest(BaseModel):
+    url: str
+    conversation_id: Optional[int] = None

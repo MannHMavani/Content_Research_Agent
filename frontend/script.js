@@ -225,24 +225,28 @@ async function loadConversations() {
 }
 
 async function renameConversation(id, currentTitle) {
+    const isDark = document.documentElement.classList.contains('dark');
     const { value: newTitle } = await Swal.fire({
-        title: 'Rename Chat',
+        title: 'Rename Research Chat',
         input: 'text',
         inputValue: currentTitle,
+        inputPlaceholder: 'Enter chat title...',
         showCancelButton: true,
         confirmButtonText: 'Save',
         confirmButtonColor: '#8b5cf6',
+        cancelButtonColor: isDark ? '#1e293b' : '#f1f5f9',
+        reverseButtons: true,
         inputValidator: (value) => {
-            if (!value) return 'You need to write something!';
+            if (!value || !value.trim()) return 'Title cannot be empty!';
         }
     });
 
-    if (newTitle && newTitle !== currentTitle) {
+    if (newTitle && newTitle.trim() !== currentTitle) {
         try {
             await fetch(`${API_URL}/tools/conversations/${id}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ title: newTitle })
+                body: JSON.stringify({ title: newTitle.trim() })
             });
             showToast("Chat renamed", "success");
             await loadConversationsWithoutSwitching();
@@ -253,14 +257,22 @@ async function renameConversation(id, currentTitle) {
 }
 
 async function deleteConversation(id) {
+    const isDark = document.documentElement.classList.contains('dark');
     const result = await Swal.fire({
-        title: 'Are you sure?',
-        text: "This will permanently delete this conversation.",
+        title: 'Delete Chat Session?',
+        html: `
+            <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                This will permanently delete this conversation and its entire research message history.
+            </p>
+        `,
         icon: 'warning',
         showCancelButton: true,
-        confirmButtonColor: '#f43f5e',
-        cancelButtonColor: '#8b5cf6',
-        confirmButtonText: 'Yes, delete it!'
+        confirmButtonColor: '#e11d48',
+        cancelButtonColor: isDark ? '#1e293b' : '#f1f5f9',
+        confirmButtonText: 'Yes, Delete',
+        cancelButtonText: 'Cancel',
+        reverseButtons: true,
+        focusCancel: true
     });
 
     if (result.isConfirmed) {
@@ -567,7 +579,19 @@ function addFileCard(filename) {
     let iconColorClass = "text-brand-600 dark:text-brand-400";
     let bgColorClass = "bg-brand-500/10 border-brand-500/20";
 
-    if (ext === "pdf") {
+    if (filename.startsWith("web_")) {
+        icon = "public";
+        iconColorClass = "text-teal-600 dark:text-teal-400";
+        bgColorClass = "bg-teal-500/10 border-teal-500/20";
+    } else if (filename.startsWith("youtube_")) {
+        icon = "smart_display";
+        iconColorClass = "text-rose-600 dark:text-rose-400";
+        bgColorClass = "bg-rose-500/10 border-rose-500/20";
+    } else if (filename.startsWith("github_")) {
+        icon = "terminal";
+        iconColorClass = "text-purple-600 dark:text-purple-400";
+        bgColorClass = "bg-purple-500/10 border-purple-500/20";
+    } else if (ext === "pdf") {
         icon = "picture_as_pdf";
         iconColorClass = "text-rose-600 dark:text-rose-400";
         bgColorClass = "bg-rose-500/10 border-rose-500/20";
@@ -622,24 +646,58 @@ function addFileCard(filename) {
 async function deleteFileWorkspace(event, filename, cardElement) {
     event.stopPropagation();
 
+    const isDark = document.documentElement.classList.contains('dark');
+    
+    // Format human-friendly display name and channel styling
+    let cleanName = filename;
+    let icon = "description";
+    let iconColor = "text-brand-500";
+    let iconBg = "bg-brand-500/10 border-brand-500/20";
+
+    if (filename.startsWith("youtube_")) {
+        icon = "smart_display";
+        iconColor = "text-rose-500";
+        iconBg = "bg-rose-500/10 border-rose-500/20";
+        const parts = filename.replace(/^youtube_[^_]+_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    } else if (filename.startsWith("web_")) {
+        icon = "public";
+        iconColor = "text-teal-500";
+        iconBg = "bg-teal-500/10 border-teal-500/20";
+        const parts = filename.replace(/^web_[^_]+_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    } else if (filename.startsWith("github_")) {
+        icon = "terminal";
+        iconColor = "text-purple-500";
+        iconBg = "bg-purple-500/10 border-purple-500/20";
+        const parts = filename.replace(/^github_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, "/");
+    }
+
     const result = await Swal.fire({
         title: 'Delete Document?',
-        text: `Are you sure you want to remove ${filename} from your workspace knowledge base?`,
+        html: `
+            <p class="text-xs text-slate-500 dark:text-slate-400 mb-3.5 leading-relaxed">
+                Are you sure you want to remove this document from your workspace knowledge base?
+            </p>
+            <div class="p-3 rounded-2xl bg-slate-100/90 dark:bg-slate-800/90 border border-slate-200/80 dark:border-white/10 flex items-center gap-3 text-left shadow-sm">
+                <div class="w-9 h-9 rounded-xl ${iconBg} border flex items-center justify-center shrink-0">
+                    <span class="material-symbols-rounded ${iconColor} text-lg">${icon}</span>
+                </div>
+                <div class="min-w-0 flex-1">
+                    <p class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${cleanName}</p>
+                    <p class="text-[10px] text-slate-400 dark:text-slate-500 font-mono truncate mt-0.5">${filename}</p>
+                </div>
+            </div>
+        `,
         icon: 'warning',
         showCancelButton: true,
-        confirmButtonColor: '#ef4444',
-        cancelButtonColor: '#1f2937',
-        confirmButtonText: 'Delete',
+        confirmButtonColor: '#e11d48',
+        cancelButtonColor: isDark ? '#1e293b' : '#f1f5f9',
+        confirmButtonText: 'Yes, Delete',
         cancelButtonText: 'Cancel',
-        background: '#ffffff',
-        color: '#1f2937',
-        customClass: {
-            popup: 'rounded-2xl shadow-2xl border border-gray-100 font-sans',
-            title: 'text-xl font-bold text-gray-800',
-            htmlContainer: 'text-sm text-gray-500',
-            confirmButton: 'rounded-xl px-5 py-2.5 text-sm font-bold shadow-lg hover:shadow-red-500/30 transition-all',
-            cancelButton: 'rounded-xl px-5 py-2.5 text-sm font-medium hover:bg-gray-100 transition-all'
-        }
+        reverseButtons: true,
+        focusCancel: true
     });
 
     if (result.isConfirmed) {
@@ -754,6 +812,9 @@ async function pollTaskStatus(taskId, filename) {
                 if (task.status === "COMPLETED") {
                     showToast(`Successfully indexed ${filename} (${task.chunks_processed || 0} chunks)`, "success");
                     addFileCard(filename);
+                    if (typeof updateKnowledgeGraphBadge === 'function') {
+                        updateKnowledgeGraphBadge(currentConversationId);
+                    }
                     return;
                 } else if (task.status === "FAILED") {
                     showToast(`Failed to process ${filename}: ${task.error_message || 'Processing error'}`, "error");
@@ -825,42 +886,213 @@ async function handlePaste() {
 }
 
 // ==========================================
+// MULTI-CHANNEL INGESTION (WEB, YOUTUBE, GITHUB)
+// ==========================================
+
+async function ensureConversationForIngest(defaultTitle = "New Research Chat") {
+    if (!currentConversationId) {
+        try {
+            const resp = await fetch(`${API_URL}/tools/conversations`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ title: defaultTitle })
+            });
+            const convData = await resp.json();
+            if (convData.status === 200 && convData.data) {
+                currentConversationId = convData.data.id;
+                await loadConversationsWithoutSwitching();
+                switchConversation(currentConversationId);
+            }
+        } catch (err) {
+            console.error("Failed to auto-create conversation for ingest:", err);
+        }
+    }
+    return currentConversationId;
+}
+
+function switchIngestTab(tab) {
+    const tabs = ['file', 'web', 'youtube', 'github'];
+    tabs.forEach(t => {
+        const btn = document.getElementById(`ingest-tab-btn-${t}`);
+        const panel = document.getElementById(`ingest-panel-${t}`);
+        if (!btn || !panel) return;
+
+        if (t === tab) {
+            btn.className = "py-1 px-1 rounded-lg bg-white dark:bg-slate-700 text-brand-600 dark:text-white shadow-sm flex flex-col items-center gap-0.5 transition-all";
+            panel.classList.remove("hidden");
+            panel.classList.add("block");
+        } else {
+            btn.className = "py-1 px-1 rounded-lg hover:text-slate-800 dark:hover:text-slate-200 flex flex-col items-center gap-0.5 transition-all";
+            panel.classList.remove("block");
+            panel.classList.add("hidden");
+        }
+    });
+}
+
+async function handleUrlIngest() {
+    const input = document.getElementById("ingest-web-url");
+    const submitBtn = document.getElementById("ingest-web-submit");
+    if (!input) return;
+
+    const url = input.value.trim();
+    if (!url) {
+        showToast("Please enter a valid webpage URL", "error");
+        return;
+    }
+
+    try {
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base animate-spin">progress_activity</span><span>Scraping...</span>';
+        }
+
+        await ensureConversationForIngest("Web Article Research");
+
+        const response = await fetch(`${API_URL}/ingestion/url`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: url, conversation_id: currentConversationId })
+        });
+
+        const data = await response.json();
+        if (response.ok && data.status === 200) {
+            showToast("Web article accepted! Indexing in background...", "info");
+            input.value = "";
+            if (data.data && data.data.task_id) {
+                pollTaskStatus(data.data.task_id, data.data.filename);
+            }
+        } else {
+            throw new Error(data.message || data.detail || "Failed to ingest web article");
+        }
+    } catch (err) {
+        showToast(err.message, "error");
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base">download_for_offline</span><span>Scrape & Index</span>';
+        }
+    }
+}
+
+async function handleYouTubeIngest() {
+    const input = document.getElementById("ingest-youtube-url");
+    const submitBtn = document.getElementById("ingest-youtube-submit");
+    if (!input) return;
+
+    const url = input.value.trim();
+    if (!url) {
+        showToast("Please enter a valid YouTube URL", "error");
+        return;
+    }
+
+    try {
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base animate-spin">progress_activity</span><span>Extracting...</span>';
+        }
+
+        await ensureConversationForIngest("YouTube Video Research");
+
+        const response = await fetch(`${API_URL}/ingestion/youtube`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: url, conversation_id: currentConversationId })
+        });
+
+        const data = await response.json();
+        if (response.ok && data.status === 200) {
+            showToast("YouTube video accepted! Indexing transcript in background...", "info");
+            input.value = "";
+            if (data.data && data.data.task_id) {
+                pollTaskStatus(data.data.task_id, data.data.filename);
+            }
+        } else {
+            throw new Error(data.message || data.detail || "Failed to ingest YouTube video");
+        }
+    } catch (err) {
+        showToast(err.message, "error");
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base">subtitles</span><span>Transcribe Video</span>';
+        }
+    }
+}
+
+async function handleGitHubIngest() {
+    const input = document.getElementById("ingest-github-url");
+    const submitBtn = document.getElementById("ingest-github-submit");
+    if (!input) return;
+
+    const url = input.value.trim();
+    if (!url) {
+        showToast("Please enter a valid GitHub repository URL", "error");
+        return;
+    }
+
+    try {
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base animate-spin">progress_activity</span><span>Ingesting...</span>';
+        }
+
+        await ensureConversationForIngest("GitHub Repository Research");
+
+        const response = await fetch(`${API_URL}/ingestion/github`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: url, conversation_id: currentConversationId })
+        });
+
+        const data = await response.json();
+        if (response.ok && data.status === 200) {
+            showToast("GitHub repository accepted! Indexing docs in background...", "info");
+            input.value = "";
+            if (data.data && data.data.task_id) {
+                pollTaskStatus(data.data.task_id, data.data.filename);
+            }
+        } else {
+            throw new Error(data.message || data.detail || "Failed to ingest GitHub repository");
+        }
+    } catch (err) {
+        showToast(err.message, "error");
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base">folder_zip</span><span>Ingest Docs & Tree</span>';
+        }
+    }
+}
+
+// ==========================================
 // 5. SESSION RESET (SWEETALERT2)
 // ==========================================
 async function resetSession() {
+    const isDark = document.documentElement.classList.contains('dark');
     const result = await Swal.fire({
-        title: 'Clear Workspace?',
-        text: "This will remove all uploaded documents and chat history.",
+        title: 'Clear Studio Workspace?',
+        html: `
+            <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                This will clear all uploaded documents, scraped articles, and active chat history from this workspace.
+            </p>
+        `,
         icon: 'warning',
         showCancelButton: true,
-        confirmButtonColor: '#ef4444',
-        cancelButtonColor: '#1f2937',
-        confirmButtonText: 'Yes, clear it',
+        confirmButtonColor: '#e11d48',
+        cancelButtonColor: isDark ? '#1e293b' : '#f1f5f9',
+        confirmButtonText: 'Yes, Clear All',
         cancelButtonText: 'Cancel',
-        background: '#ffffff',
-        color: '#1f2937',
-        iconColor: '#ef4444',
         reverseButtons: true,
-        backdrop: true, // CSS Blur effect
-        customClass: {
-            popup: 'rounded-2xl shadow-2xl border border-gray-100 font-sans',
-            title: 'text-xl font-bold text-gray-800',
-            htmlContainer: 'text-sm text-gray-500',
-            confirmButton: 'rounded-xl px-5 py-2.5 text-sm font-bold shadow-lg hover:shadow-red-500/30 transition-all',
-            cancelButton: 'rounded-xl px-5 py-2.5 text-sm font-medium hover:bg-gray-100 transition-all'
-        }
+        focusCancel: true
     });
 
     if (result.isConfirmed) {
         Swal.fire({
             title: 'Cleaning up...',
-            html: '<span class="text-xs text-gray-400">This may take a second</span>',
+            html: '<span class="text-xs text-slate-400">Removing workspace assets...</span>',
             didOpen: () => { Swal.showLoading() },
-            background: 'rgba(255, 255, 255, 0.9)',
-            backdrop: true,
             allowOutsideClick: false,
-            showConfirmButton: false,
-            customClass: { popup: 'rounded-2xl' }
+            showConfirmButton: false
         });
 
         try {
@@ -1130,6 +1362,7 @@ function renderStreamContent(div, text, isDone) {
             img.className = "rounded-2xl border border-slate-200 dark:border-white/10 shadow-lg my-3 max-h-80 max-w-full object-contain cursor-pointer transition-all duration-200 hover:scale-[1.015] hover:shadow-brand-500/20";
             img.title = "Click to view full size";
             img.onclick = () => openImageModal(img.src, img.alt);
+            img.onerror = () => { img.style.display = 'none'; };
         });
 
         // Show download button with Motion spring animation
@@ -1274,6 +1507,7 @@ function appendMessage(role, text) {
         img.className = "rounded-2xl border border-slate-200 dark:border-white/10 shadow-lg my-3 max-h-80 max-w-full object-contain cursor-pointer transition-all duration-200 hover:scale-[1.015] hover:shadow-brand-500/20";
         img.title = "Click to view full size";
         img.onclick = () => openImageModal(img.src, img.alt);
+        img.onerror = () => { img.style.display = 'none'; };
     });
 
     history.appendChild(div);
