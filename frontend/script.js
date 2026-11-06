@@ -852,60 +852,53 @@ function updateActiveIngestionTrayCount() {
 
 function updateCardPipelineStepper(card, stage, progress) {
     if (!card) return;
-    const sExtract = card.querySelector(".stage-extract");
-    const sChunk = card.querySelector(".stage-chunk");
-    const sVector = card.querySelector(".stage-vector");
-    const sGraph = card.querySelector(".stage-graph");
+    const stepElements = card.querySelectorAll("[data-step]");
+    if (!stepElements || stepElements.length < 4) return;
 
-    const steps = [
-        { el: sExtract, num: 1, label: "Extract" },
-        { el: sChunk, num: 2, label: "Chunk" },
-        { el: sVector, num: 3, label: "Embed" },
-        { el: sGraph, num: 4, label: "Graph" }
-    ];
+    const upperStage = (stage || "").toUpperCase();
+    const pct = typeof progress === 'number' ? progress : 0;
 
     // Determine state for each step: 0 = pending, 1 = active, 2 = done
     let stepStates = [0, 0, 0, 0];
-    const upperStage = (stage || "").toUpperCase();
 
-    if (upperStage === "COMPLETED" || progress >= 100) {
+    if (upperStage === "COMPLETED" || pct >= 100) {
         stepStates = [2, 2, 2, 2];
-    } else if (upperStage === "GRAPH_RAG" || progress >= 85) {
-        stepStates = [2, 2, 2, 1];
-    } else if (upperStage === "VECTORIZING" || progress >= 65) {
-        stepStates = [2, 2, 1, 0];
-    } else if (upperStage === "CHUNKING" || upperStage === "STORING_DOCS" || progress >= 40) {
-        stepStates = [2, 1, 0, 0];
+    } else if (upperStage === "GRAPH_RAG" || pct >= 85) {
+        stepStates = [2, 2, 2, 1]; // Parse, Split, Embed done; Graph active
+    } else if (upperStage === "VECTORIZING" || pct >= 65) {
+        stepStates = [2, 2, 1, 0]; // Parse, Split done; Embed active
+    } else if (upperStage === "CHUNKING" || upperStage === "STORING_DOCS" || pct >= 35) {
+        stepStates = [2, 1, 0, 0]; // Parse done; Split active
     } else {
-        // QUEUED or EXTRACTING
-        stepStates = [1, 0, 0, 0];
+        // QUEUED, EXTRACTING, or pct < 35
+        stepStates = [1, 0, 0, 0]; // Parse active
     }
 
-    steps.forEach((s, idx) => {
-        if (!s.el) return;
+    stepElements.forEach((el, idx) => {
         const state = stepStates[idx];
-        const dot = s.el.querySelector(".stage-dot");
+        const dot = el.querySelector(".stage-dot");
+        const stepNum = idx + 1;
 
         if (state === 2) {
             // Completed (Apple Mint)
-            s.el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9.5px] font-semibold transition-all duration-300 text-emerald-700 dark:text-emerald-300 bg-emerald-50/90 dark:bg-emerald-500/15 border border-emerald-200/70 dark:border-emerald-500/25";
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-semibold transition-all duration-300 text-emerald-700 dark:text-emerald-300 bg-emerald-50/90 dark:bg-emerald-500/15 border border-emerald-200/70 dark:border-emerald-500/25";
             if (dot) {
                 dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[9px] font-bold";
                 dot.innerHTML = `<span class="material-symbols-rounded text-[10px] leading-none">check</span>`;
             }
         } else if (state === 1) {
             // Active (Apple Soft Indigo Pulsing)
-            s.el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9.5px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-xs";
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-xs";
             if (dot) {
                 dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse";
-                dot.textContent = s.num;
+                dot.textContent = stepNum;
             }
         } else {
             // Pending (Muted Pastel Slate)
-            s.el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9.5px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent";
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent";
             if (dot) {
                 dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium";
-                dot.textContent = s.num;
+                dot.textContent = stepNum;
             }
         }
     });
@@ -947,21 +940,21 @@ function trackIngestionProgress(taskId, filename) {
 
             <!-- 4-Stage Micro-Pipeline Stepper -->
             <div class="task-stepper grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-50/80 dark:bg-white/[0.03] border border-slate-200/50 dark:border-white/5 my-2">
-                <div class="stage-step stage-extract flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9.5px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-xs">
+                <div data-step="1" class="stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-xs">
                     <span class="stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse">1</span>
-                    <span class="truncate">Extract</span>
+                    <span>Parse</span>
                 </div>
-                <div class="stage-step stage-chunk flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9.5px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500">
+                <div data-step="2" class="stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
                     <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">2</span>
-                    <span class="truncate">Chunk</span>
+                    <span>Split</span>
                 </div>
-                <div class="stage-step stage-vector flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9.5px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500">
+                <div data-step="3" class="stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
                     <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">3</span>
-                    <span class="truncate">Embed</span>
+                    <span>Embed</span>
                 </div>
-                <div class="stage-step stage-graph flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9.5px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500">
+                <div data-step="4" class="stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
                     <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">4</span>
-                    <span class="truncate">Graph</span>
+                    <span>Graph</span>
                 </div>
             </div>
 
