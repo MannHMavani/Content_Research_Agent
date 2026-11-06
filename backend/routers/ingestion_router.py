@@ -17,6 +17,7 @@ from backend.schemas.api_models import (
 from backend.utils.responses import success_response
 from backend.services.ingestion import process_document, process_document_background, reset_database
 from backend.services.progress_manager import progress_manager
+from backend.services.deduplication import compute_file_sha256, compute_url_sha256, compute_text_sha256
 from backend.services.extractors.web_extractor import extract_web_article
 from backend.services.extractors.youtube_extractor import extract_youtube_transcript
 from backend.services.extractors.github_extractor import extract_github_repo_docs
@@ -26,7 +27,8 @@ from backend.database.database import (
     delete_document_chunks,
     get_files_for_workspace,
     create_document_task,
-    get_document_task
+    get_document_task,
+    check_content_duplicate
 )
 
 logger = logging.getLogger(__name__)
@@ -124,6 +126,29 @@ async def upload_file(
                    f"{MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
         )
 
+    # Content Deduplication Pre-Check (SHA-256)
+    file_hash = compute_file_sha256(file_path)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=file_hash,
+        filename=file.filename,
+        conversation_id=conversation_id
+    )
+    if duplicate:
+        # Reclaim temporary disk storage
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        logger.info(f"Duplicate file detected: '{file.filename}' matches existing '{duplicate['filename']}'. Short-circuiting.")
+        return success_response(
+            message=f"'{file.filename}' is already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
+
     try:
         task_id = await create_document_task(workspace_id, file.filename, conversation_id=conversation_id)
         background_tasks.add_task(
@@ -163,6 +188,25 @@ async def paste_content(
 
     if not request.text.strip():
         raise HTTPException(status_code=400, detail="Content cannot be empty")
+
+    # Content Deduplication Pre-Check (SHA-256 on normalized text)
+    text_hash = compute_text_sha256(request.text)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=text_hash,
+        conversation_id=request.conversation_id
+    )
+    if duplicate:
+        logger.info(f"Duplicate pasted content detected. Reusing existing '{duplicate['filename']}'.")
+        return success_response(
+            message="Pasted content already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
 
     timestamp = int(time.time())
     base_name = request.filename if request.filename else "pasted_content"
@@ -206,6 +250,26 @@ async def ingest_url(
     if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
+    # Content Deduplication Pre-Check (Canonical URL Hash)
+    canonical_url, url_hash = compute_url_sha256(request.url)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=url_hash,
+        canonical_url=canonical_url,
+        conversation_id=request.conversation_id
+    )
+    if duplicate:
+        logger.info(f"Duplicate web article detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
+        return success_response(
+            message="Web article already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
+
     clean_filename, file_path = await extract_web_article(request.url)
     try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
@@ -241,6 +305,26 @@ async def ingest_youtube(
     if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
+    # Content Deduplication Pre-Check (Canonical YouTube URL Hash)
+    canonical_url, url_hash = compute_url_sha256(request.url)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=url_hash,
+        canonical_url=canonical_url,
+        conversation_id=request.conversation_id
+    )
+    if duplicate:
+        logger.info(f"Duplicate YouTube video detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
+        return success_response(
+            message="YouTube transcript already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
+
     clean_filename, file_path = await extract_youtube_transcript(request.url)
     try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
@@ -275,6 +359,26 @@ async def ingest_github(
     workspace_id = get_workspace_id(current_user)
     if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+
+    # Content Deduplication Pre-Check (Canonical GitHub URL Hash)
+    canonical_url, url_hash = compute_url_sha256(request.url)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=url_hash,
+        canonical_url=canonical_url,
+        conversation_id=request.conversation_id
+    )
+    if duplicate:
+        logger.info(f"Duplicate GitHub repository detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
+        return success_response(
+            message="GitHub repository already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
 
     clean_filename, file_path = await extract_github_repo_docs(request.url)
     try:

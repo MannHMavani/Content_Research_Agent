@@ -522,6 +522,16 @@
         .apple-card-spring {
             transition: transform 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.45s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.3s ease, background-color 0.3s ease;
         }
+
+        @keyframes apple-title-in {
+            0% { opacity: 0; transform: translateY(-4px) scale(0.97); }
+            100% { opacity: 1; transform: translateY(0) scale(1); }
+        }
+
+        .conv-title-morph {
+            animation: apple-title-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+            color: #6366f1 !important;
+        }
     </style>
 </head>
 <body class="bg-slate-50 dark:bg-slateDark-950 text-slate-800 dark:text-gray-200 h-screen flex antialiased overflow-hidden font-sans relative transition-colors duration-300">
@@ -853,7 +863,7 @@
 
                 <!-- Channel 2: Web URL Scraper Panel -->
                 <div id="ingest-panel-web" class="hidden space-y-2">
-                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3.5 space-y-3 shadow-xs">
+                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3 space-y-2.5 shadow-xs">
                         <div class="flex items-center justify-between">
                             <div class="flex items-center gap-2">
                                 <div class="w-6 h-6 rounded-lg bg-sky-50 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-500/20 flex items-center justify-center">
@@ -863,23 +873,23 @@
                             </div>
                             <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-sky-50 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-500/20 text-sky-700 dark:text-sky-300 font-medium">Full Text</span>
                         </div>
-                        <div class="space-y-2">
-                            <div class="relative flex items-center">
-                                <span class="material-symbols-rounded absolute left-3 text-slate-400 dark:text-slate-500 text-sm pointer-events-none">link</span>
-                                <input id="ingest-web-url" type="url" placeholder="https://example.com/article" 
-                                    onkeydown="if(event.key==='Enter') handleUrlIngest()"
-                                    class="w-full pl-8 pr-8 py-2.5 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-500/50 focus:ring-2 focus:ring-sky-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
-                                <button type="button" onclick="clearIngestInput('ingest-web-url')" class="clear-btn absolute right-2.5 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
+                        <div class="relative flex items-center">
+                            <span class="material-symbols-rounded absolute left-2.5 text-sky-500/80 dark:text-sky-400 text-sm pointer-events-none">link</span>
+                            <input id="ingest-web-url" type="url" placeholder="https://example.com/article" 
+                                onkeydown="if(event.key==='Enter') handleUrlIngest()"
+                                class="w-full pl-8 pr-[78px] py-2 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-500/50 focus:ring-2 focus:ring-sky-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
+                            <div class="absolute right-1.5 flex items-center gap-1">
+                                <button type="button" onclick="clearIngestInput('ingest-web-url')" class="clear-btn p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
                                     <span class="material-symbols-rounded text-xs">close</span>
                                 </button>
+                                <button id="ingest-web-submit" onclick="handleUrlIngest()" 
+                                    class="py-1 px-2.5 rounded-lg bg-gradient-to-r from-sky-500 to-teal-500 hover:from-sky-600 hover:to-teal-600 text-white font-medium text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 active:scale-95" title="Scrape & Index (Enter)">
+                                    <span>Scrape</span>
+                                    <span class="material-symbols-rounded text-xs">arrow_forward</span>
+                                </button>
                             </div>
-                            <button id="ingest-web-submit" onclick="handleUrlIngest()" 
-                                class="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-sky-500 to-teal-500 hover:from-sky-600 hover:to-teal-600 text-white font-semibold text-xs shadow-sm shadow-sky-500/20 hover:shadow-md hover:shadow-sky-500/30 transition-all duration-200 flex items-center justify-center gap-1.5 active:scale-[0.98]">
-                                <span class="material-symbols-rounded text-sm">download_for_offline</span>
-                                <span>Scrape & Index</span>
-                            </button>
                         </div>
-                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9.5px] text-slate-400 dark:text-slate-500">
+                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9px] text-slate-400 dark:text-slate-500 px-0.5">
                             <span class="flex items-center gap-1">
                                 <span class="material-symbols-rounded text-[11px] text-sky-500">article</span> Readability Clean
                             </span>
@@ -892,7 +902,7 @@
 
                 <!-- Channel 3: YouTube Ingestor Panel -->
                 <div id="ingest-panel-youtube" class="hidden space-y-2">
-                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3.5 space-y-3 shadow-xs">
+                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3 space-y-2.5 shadow-xs">
                         <div class="flex items-center justify-between">
                             <div class="flex items-center gap-2">
                                 <div class="w-6 h-6 rounded-lg bg-rose-50 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20 flex items-center justify-center">
@@ -902,25 +912,25 @@
                             </div>
                             <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-rose-50 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20 text-rose-700 dark:text-rose-300 font-medium">Whisper AI</span>
                         </div>
-                        <div class="space-y-2">
-                            <div class="relative flex items-center">
-                                <span class="material-symbols-rounded absolute left-3 text-slate-400 dark:text-slate-500 text-sm pointer-events-none">link</span>
-                                <input id="ingest-youtube-url" type="url" placeholder="https://youtube.com/watch?v=..." 
-                                    onkeydown="if(event.key==='Enter') handleYouTubeIngest()"
-                                    class="w-full pl-8 pr-8 py-2.5 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-rose-500/50 focus:ring-2 focus:ring-rose-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
-                                <button type="button" onclick="clearIngestInput('ingest-youtube-url')" class="clear-btn absolute right-2.5 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
+                        <div class="relative flex items-center">
+                            <span class="material-symbols-rounded absolute left-2.5 text-rose-500/80 dark:text-rose-400 text-sm pointer-events-none">play_circle</span>
+                            <input id="ingest-youtube-url" type="url" placeholder="https://youtube.com/watch?v=..." 
+                                onkeydown="if(event.key==='Enter') handleYouTubeIngest()"
+                                class="w-full pl-8 pr-[78px] py-2 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-rose-500/50 focus:ring-2 focus:ring-rose-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
+                            <div class="absolute right-1.5 flex items-center gap-1">
+                                <button type="button" onclick="clearIngestInput('ingest-youtube-url')" class="clear-btn p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
                                     <span class="material-symbols-rounded text-xs">close</span>
                                 </button>
+                                <button id="ingest-youtube-submit" onclick="handleYouTubeIngest()" 
+                                    class="py-1 px-2.5 rounded-lg bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-600 hover:to-rose-700 text-white font-medium text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 active:scale-95" title="Transcribe Video (Enter)">
+                                    <span>Fetch</span>
+                                    <span class="material-symbols-rounded text-xs">arrow_forward</span>
+                                </button>
                             </div>
-                            <button id="ingest-youtube-submit" onclick="handleYouTubeIngest()" 
-                                class="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-600 hover:to-rose-700 text-white font-semibold text-xs shadow-sm shadow-rose-500/20 hover:shadow-md hover:shadow-rose-500/30 transition-all duration-200 flex items-center justify-center gap-1.5 active:scale-[0.98]">
-                                <span class="material-symbols-rounded text-sm">subtitles</span>
-                                <span>Transcribe & Index</span>
-                            </button>
                         </div>
-                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9.5px] text-slate-400 dark:text-slate-500">
+                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9px] text-slate-400 dark:text-slate-500 px-0.5">
                             <span class="flex items-center gap-1">
-                                <span class="material-symbols-rounded text-[11px] text-rose-500">subtitles</span> Captions + Audio
+                                <span class="material-symbols-rounded text-[11px] text-rose-500">subtitles</span> Captions & Audio
                             </span>
                             <span class="flex items-center gap-1">
                                 <span class="material-symbols-rounded text-[11px] text-emerald-500">schedule</span> Timestamped Chunks
@@ -931,7 +941,7 @@
 
                 <!-- Channel 4: GitHub Ingestor Panel -->
                 <div id="ingest-panel-github" class="hidden space-y-2">
-                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3.5 space-y-3 shadow-xs">
+                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3 space-y-2.5 shadow-xs">
                         <div class="flex items-center justify-between">
                             <div class="flex items-center gap-2">
                                 <div class="w-6 h-6 rounded-lg bg-purple-50 dark:bg-purple-500/10 border border-purple-200/80 dark:border-purple-500/20 flex items-center justify-center">
@@ -941,23 +951,23 @@
                             </div>
                             <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-purple-50 dark:bg-purple-500/10 border border-purple-200/80 dark:border-purple-500/20 text-purple-700 dark:text-purple-300 font-medium">Tree & Docs</span>
                         </div>
-                        <div class="space-y-2">
-                            <div class="relative flex items-center">
-                                <span class="material-symbols-rounded absolute left-3 text-slate-400 dark:text-slate-500 text-sm pointer-events-none">link</span>
-                                <input id="ingest-github-url" type="url" placeholder="https://github.com/owner/repo" 
-                                    onkeydown="if(event.key==='Enter') handleGitHubIngest()"
-                                    class="w-full pl-8 pr-8 py-2.5 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-purple-500/50 focus:ring-2 focus:ring-purple-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
-                                <button type="button" onclick="clearIngestInput('ingest-github-url')" class="clear-btn absolute right-2.5 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
+                        <div class="relative flex items-center">
+                            <span class="material-symbols-rounded absolute left-2.5 text-purple-500/80 dark:text-purple-400 text-sm pointer-events-none">code</span>
+                            <input id="ingest-github-url" type="url" placeholder="https://github.com/owner/repo" 
+                                onkeydown="if(event.key==='Enter') handleGitHubIngest()"
+                                class="w-full pl-8 pr-[78px] py-2 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-purple-500/50 focus:ring-2 focus:ring-purple-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
+                            <div class="absolute right-1.5 flex items-center gap-1">
+                                <button type="button" onclick="clearIngestInput('ingest-github-url')" class="clear-btn p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
                                     <span class="material-symbols-rounded text-xs">close</span>
                                 </button>
+                                <button id="ingest-github-submit" onclick="handleGitHubIngest()" 
+                                    class="py-1 px-2.5 rounded-lg bg-gradient-to-r from-purple-500 to-indigo-600 hover:from-purple-600 hover:to-indigo-700 text-white font-medium text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 active:scale-95" title="Ingest Repo (Enter)">
+                                    <span>Ingest</span>
+                                    <span class="material-symbols-rounded text-xs">arrow_forward</span>
+                                </button>
                             </div>
-                            <button id="ingest-github-submit" onclick="handleGitHubIngest()" 
-                                class="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-purple-500 to-indigo-600 hover:from-purple-600 hover:to-indigo-700 text-white font-semibold text-xs shadow-sm shadow-purple-500/20 hover:shadow-md hover:shadow-purple-500/30 transition-all duration-200 flex items-center justify-center gap-1.5 active:scale-[0.98]">
-                                <span class="material-symbols-rounded text-sm">folder_zip</span>
-                                <span>Ingest Docs & Tree</span>
-                            </button>
                         </div>
-                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9.5px] text-slate-400 dark:text-slate-500">
+                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9px] text-slate-400 dark:text-slate-500 px-0.5">
                             <span class="flex items-center gap-1">
                                 <span class="material-symbols-rounded text-[11px] text-purple-500">menu_book</span> README & Specs
                             </span>

@@ -272,6 +272,57 @@ async def get_files_for_workspace(workspace_id: int, conversation_id: int = None
 async def get_files_for_conversation(workspace_id: int, conversation_id: int) -> list:
     return await get_files_for_workspace(workspace_id, conversation_id=conversation_id)
 
+async def check_content_duplicate(
+    workspace_id: int, 
+    content_hash: str = None, 
+    canonical_url: str = None, 
+    filename: str = None,
+    conversation_id: int = None
+) -> dict | None:
+    """
+    Checks if a document with the identical SHA-256 content_hash, canonical_url,
+    or filename already exists in this workspace (and optionally in this conversation).
+    Zero database schema alterations: inspects Document.metadata_json JSONB field.
+    """
+    async with AsyncSessionLocal() as session:
+        stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
+        res = await session.execute(stmt)
+        
+        matching_chunks = 0
+        matching_source = None
+        matching_conv_id = None
+
+        for metadata in res.scalars():
+            if not metadata or not isinstance(metadata, dict):
+                continue
+            
+            doc_conv_id = metadata.get("conversation_id")
+            
+            matched = False
+            if content_hash and metadata.get("content_hash") == content_hash:
+                matched = True
+            elif canonical_url and metadata.get("canonical_url") == canonical_url:
+                matched = True
+            elif filename and os.path.basename(metadata.get("source", "")) == filename:
+                if conversation_id is None or doc_conv_id == conversation_id:
+                    matched = True
+
+            if matched:
+                matching_chunks += 1
+                if not matching_source:
+                    matching_source = os.path.basename(metadata.get("source", "")) or filename
+                    matching_conv_id = doc_conv_id
+
+        if matching_chunks > 0:
+            return {
+                "duplicate": True,
+                "filename": matching_source or filename or "document",
+                "chunks_count": matching_chunks,
+                "conversation_id": matching_conv_id
+            }
+
+        return None
+
 
 async def create_document_task(workspace_id: int, filename: str, conversation_id: int = None) -> int:
     async with AsyncSessionLocal() as session:

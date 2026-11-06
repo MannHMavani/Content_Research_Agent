@@ -114,6 +114,10 @@ function connectWebSocket() {
                 appendBotStreamMessage(activeStreamMessageId);
             } else if (data.type === "research_step") {
                 handleResearchStep(data);
+            } else if (data.type === "title_updated") {
+                if (data.conversation_id && data.title) {
+                    updateConversationTitleInUI(data.conversation_id, data.title);
+                }
             } else if (data.type === "chunk") {
                 activeStreamText += data.text;
                 updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
@@ -194,10 +198,12 @@ async function loadConversations() {
         if (data.data && data.data.length > 0) {
             data.data.forEach(conv => {
                 const wrapper = document.createElement("div");
+                wrapper.id = `conversation-${conv.id}`;
+                wrapper.dataset.convId = conv.id;
                 wrapper.className = `group flex items-center justify-between p-2 rounded-lg transition-all duration-200 cursor-pointer ${currentConversationId === conv.id ? 'bg-brand-50 border border-brand-200 dark:bg-brand-900/20 dark:border-brand-500/30 shadow-sm' : 'hover:bg-gray-50 dark:hover:bg-white/5 border border-transparent'}`;
 
                 const btn = document.createElement("button");
-                btn.className = `flex-1 text-left text-xs font-bold tracking-wider truncate mr-2 ${currentConversationId === conv.id ? 'text-brand-600 dark:text-brand-400' : 'text-gray-500 dark:text-gray-400 group-hover:text-gray-800 dark:group-hover:text-gray-200'}`;
+                btn.className = `conv-title-btn flex-1 text-left text-xs font-bold tracking-wider truncate mr-2 ${currentConversationId === conv.id ? 'text-brand-600 dark:text-brand-400' : 'text-gray-500 dark:text-gray-400 group-hover:text-gray-800 dark:group-hover:text-gray-200'}`;
                 btn.textContent = conv.title;
                 btn.onclick = () => switchConversation(conv.id);
 
@@ -229,6 +235,22 @@ async function loadConversations() {
         }
     } catch (e) {
         console.error(e);
+    }
+}
+
+function updateConversationTitleInUI(conversationId, newTitle) {
+    if (!conversationId || !newTitle) return;
+    const wrapper = document.getElementById(`conversation-${conversationId}`) || 
+                    document.querySelector(`[data-conv-id="${conversationId}"]`);
+    if (wrapper) {
+        const titleBtn = wrapper.querySelector(".conv-title-btn") || wrapper.querySelector("button");
+        if (titleBtn) {
+            titleBtn.classList.remove("conv-title-morph");
+            void titleBtn.offsetWidth; // Force reflow for re-triggering animation
+            titleBtn.textContent = newTitle;
+            titleBtn.classList.add("conv-title-morph");
+            setTimeout(() => titleBtn.classList.remove("conv-title-morph"), 800);
+        }
     }
 }
 
@@ -492,10 +514,12 @@ async function loadConversationsWithoutSwitching() {
         if (data.data) {
             data.data.forEach(conv => {
                 const wrapper = document.createElement("div");
+                wrapper.id = `conversation-${conv.id}`;
+                wrapper.dataset.convId = conv.id;
                 wrapper.className = `group flex items-center justify-between p-2 rounded-lg transition-all duration-200 cursor-pointer ${currentConversationId === conv.id ? 'bg-brand-50 border border-brand-200 dark:bg-brand-900/20 dark:border-brand-500/30 shadow-sm' : 'hover:bg-gray-50 dark:hover:bg-white/5 border border-transparent'}`;
 
                 const btn = document.createElement("button");
-                btn.className = `flex-1 text-left text-xs font-bold tracking-wider truncate mr-2 ${currentConversationId === conv.id ? 'text-brand-600 dark:text-brand-400' : 'text-gray-500 dark:text-gray-400 group-hover:text-gray-800 dark:group-hover:text-gray-200'}`;
+                btn.className = `conv-title-btn flex-1 text-left text-xs font-bold tracking-wider truncate mr-2 ${currentConversationId === conv.id ? 'text-brand-600 dark:text-brand-400' : 'text-gray-500 dark:text-gray-400 group-hover:text-gray-800 dark:group-hover:text-gray-200'}`;
                 btn.textContent = conv.title;
                 btn.onclick = () => switchConversation(conv.id);
 
@@ -748,6 +772,14 @@ async function handleFileUpload(files) {
         const data = await response.json();
 
         if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ ${data.data.filename || file.name} already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
             showToast("Upload accepted! Processing in background...", "info");
             if (data.data && data.data.task_id) {
                 trackIngestionProgress(data.data.task_id, data.data.filename);
@@ -860,18 +892,37 @@ function updateCardPipelineStepper(card, stage, progress) {
 
     // Determine state for each step: 0 = pending, 1 = active, 2 = done
     let stepStates = [0, 0, 0, 0];
+    let activeStepNum = 1;
 
     if (upperStage === "COMPLETED" || pct >= 100) {
         stepStates = [2, 2, 2, 2];
+        activeStepNum = 4;
     } else if (upperStage === "GRAPH_RAG" || pct >= 85) {
         stepStates = [2, 2, 2, 1]; // Parse, Split, Embed done; Graph active
+        activeStepNum = 4;
     } else if (upperStage === "VECTORIZING" || pct >= 65) {
         stepStates = [2, 2, 1, 0]; // Parse, Split done; Embed active
+        activeStepNum = 3;
     } else if (upperStage === "CHUNKING" || upperStage === "STORING_DOCS" || pct >= 35) {
         stepStates = [2, 1, 0, 0]; // Parse done; Split active
+        activeStepNum = 2;
     } else {
         // QUEUED, EXTRACTING, or pct < 35
         stepStates = [1, 0, 0, 0]; // Parse active
+        activeStepNum = 1;
+    }
+
+    // Update Stage Counter Chip in Subtitle row
+    const stageChip = card.querySelector(".task-stage-chip");
+    if (stageChip) {
+        const stepNames = ["Parsing Content", "Splitting Chunks", "Generating Embeddings", "Extracting Graph"];
+        if (pct >= 100 || upperStage === "COMPLETED") {
+            stageChip.textContent = "All 4 steps complete ✓";
+            stageChip.className = "task-stage-chip font-medium text-emerald-600 dark:text-emerald-400";
+        } else {
+            stageChip.textContent = `Stage ${activeStepNum}/4 • ${stepNames[activeStepNum - 1]}`;
+            stageChip.className = "task-stage-chip font-medium text-indigo-600 dark:text-indigo-400 truncate";
+        }
     }
 
     stepElements.forEach((el, idx) => {
@@ -881,23 +932,23 @@ function updateCardPipelineStepper(card, stage, progress) {
 
         if (state === 2) {
             // Completed (Apple Mint)
-            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-semibold transition-all duration-300 text-emerald-700 dark:text-emerald-300 bg-emerald-50/90 dark:bg-emerald-500/15 border border-emerald-200/70 dark:border-emerald-500/25";
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-semibold transition-all duration-300 text-emerald-700 dark:text-emerald-300 bg-emerald-50/90 dark:bg-emerald-500/15 border border-emerald-200/70 dark:border-emerald-500/25";
             if (dot) {
-                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[9px] font-bold";
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[9px] font-bold shrink-0";
                 dot.innerHTML = `<span class="material-symbols-rounded text-[10px] leading-none">check</span>`;
             }
         } else if (state === 1) {
             // Active (Apple Soft Indigo Pulsing)
-            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-xs";
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-2xs";
             if (dot) {
-                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse";
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse shrink-0";
                 dot.textContent = stepNum;
             }
         } else {
             // Pending (Muted Pastel Slate)
-            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent";
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent";
             if (dot) {
-                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium";
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium shrink-0";
                 dot.textContent = stepNum;
             }
         }
@@ -915,22 +966,24 @@ function trackIngestionProgress(taskId, filename) {
         card.id = cardId;
         card.className = "apple-card-spring p-3 rounded-2xl bg-white/95 dark:bg-slate-900/85 border border-slate-200/90 dark:border-white/10 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.04)] dark:shadow-[0_4px_24px_-6px_rgba(0,0,0,0.4)] backdrop-blur-xl mb-2.5 relative overflow-hidden group";
         card.innerHTML = `
-            <div class="flex items-center justify-between gap-2 mb-2">
+            <!-- Row 1: Icon + Clean Full Filename + Progress Percent -->
+            <div class="flex items-center justify-between gap-2 mb-1.5">
                 <div class="flex items-center gap-2 min-w-0 flex-1">
-                    <div class="w-7 h-7 rounded-xl ${meta.tagBg} flex items-center justify-center shrink-0 shadow-xs">
-                        <span class="material-symbols-rounded ${meta.iconColor} text-base">${meta.icon}</span>
+                    <div class="w-6 h-6 rounded-lg ${meta.tagBg} flex items-center justify-center shrink-0 shadow-2xs">
+                        <span class="material-symbols-rounded ${meta.iconColor} text-sm">${meta.icon}</span>
                     </div>
-                    <div class="min-w-0 flex-1">
-                        <div class="flex items-center gap-1.5">
-                            <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${meta.cleanName}</p>
-                            <span class="px-1.5 py-0.2 rounded-md ${meta.tagBg} text-[8.5px] font-bold tracking-wider shrink-0 uppercase">${meta.tag}</span>
-                        </div>
-                    </div>
+                    <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${meta.cleanName}</p>
                 </div>
-                <div class="flex items-center gap-1.5 shrink-0">
-                    <span class="task-timer text-[10px] font-mono text-slate-400 dark:text-slate-500 font-medium">0.0s</span>
-                    <span class="task-pct px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/60 dark:border-indigo-500/20 text-[10px] font-mono font-bold text-indigo-600 dark:text-indigo-400">5%</span>
+                <span class="task-pct px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/60 dark:border-indigo-500/20 text-[10px] font-mono font-bold text-indigo-600 dark:text-indigo-400 shrink-0">5%</span>
+            </div>
+
+            <!-- Row 2: Subtitle Row with Tag, Live Stage Chip, and Timer -->
+            <div class="flex items-center justify-between text-[9px] text-slate-400 dark:text-slate-500 mb-2 px-0.5">
+                <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="px-1.5 py-0.2 rounded-md ${meta.tagBg} font-bold tracking-wider uppercase text-[8px] shrink-0">${meta.tag}</span>
+                    <span class="task-stage-chip font-medium text-indigo-600 dark:text-indigo-400 truncate">Stage 1/4 • Parsing</span>
                 </div>
+                <span class="task-timer font-mono font-medium shrink-0">0.0s</span>
             </div>
 
             <!-- Apple Liquid Progress Bar -->
@@ -939,28 +992,28 @@ function trackIngestionProgress(taskId, filename) {
             </div>
 
             <!-- 4-Stage Micro-Pipeline Stepper -->
-            <div class="task-stepper grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-50/80 dark:bg-white/[0.03] border border-slate-200/50 dark:border-white/5 my-2">
-                <div data-step="1" class="stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-xs">
-                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse">1</span>
-                    <span>Parse</span>
+            <div class="task-stepper grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100/70 dark:bg-white/[0.03] border border-slate-200/60 dark:border-white/5 my-2">
+                <div data-step="1" class="stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-2xs">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse shrink-0">1</span>
+                    <span class="stage-label">Parse</span>
                 </div>
-                <div data-step="2" class="stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
-                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">2</span>
-                    <span>Split</span>
+                <div data-step="2" class="stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium shrink-0">2</span>
+                    <span class="stage-label">Split</span>
                 </div>
-                <div data-step="3" class="stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
-                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">3</span>
-                    <span>Embed</span>
+                <div data-step="3" class="stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium shrink-0">3</span>
+                    <span class="stage-label">Embed</span>
                 </div>
-                <div data-step="4" class="stage-step flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
-                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">4</span>
-                    <span>Graph</span>
+                <div data-step="4" class="stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium shrink-0">4</span>
+                    <span class="stage-label">Graph</span>
                 </div>
             </div>
 
             <!-- Footer: Live Stage Message & Spinner -->
-            <div class="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400 pt-0.5">
-                <span class="task-msg truncate max-w-[210px]">Queued for indexing...</span>
+            <div class="flex items-center justify-between gap-2 text-[10.5px] text-slate-500 dark:text-slate-400 pt-0.5">
+                <span class="task-msg flex-1 min-w-0 truncate">Queued for indexing...</span>
                 <div class="flex items-center gap-1.5 shrink-0">
                     <span class="task-icon material-symbols-rounded text-xs text-indigo-500 animate-spin">progress_activity</span>
                 </div>
@@ -1254,6 +1307,15 @@ async function handlePaste() {
         });
         const data = await response.json();
         if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ Snippet content already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                document.getElementById("paste-area").value = "";
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
             showToast("Content accepted! Processing in background...", "info");
             document.getElementById("paste-area").value = "";
             if (data.data && data.data.task_id) {
@@ -1353,7 +1415,7 @@ async function handleUrlIngest() {
     try {
         if (submitBtn) {
             submitBtn.disabled = true;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm animate-spin">progress_activity</span><span>Scraping...</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-xs animate-spin">progress_activity</span>';
         }
 
         await ensureConversationForIngest("Web Article Research");
@@ -1366,6 +1428,17 @@ async function handleUrlIngest() {
 
         const data = await response.json();
         if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ Web article already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                input.value = "";
+                const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+                if (clearBtn) clearBtn.classList.add("hidden");
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
             showToast("Web article accepted! Indexing in background...", "info");
             input.value = "";
             const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
@@ -1381,7 +1454,7 @@ async function handleUrlIngest() {
     } finally {
         if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm">download_for_offline</span><span>Scrape & Index</span>';
+            submitBtn.innerHTML = '<span>Scrape</span><span class="material-symbols-rounded text-xs">arrow_forward</span>';
         }
     }
 }
@@ -1400,7 +1473,7 @@ async function handleYouTubeIngest() {
     try {
         if (submitBtn) {
             submitBtn.disabled = true;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm animate-spin">progress_activity</span><span>Transcribing...</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-xs animate-spin">progress_activity</span>';
         }
 
         await ensureConversationForIngest("YouTube Video Research");
@@ -1413,6 +1486,17 @@ async function handleYouTubeIngest() {
 
         const data = await response.json();
         if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ YouTube video already indexed — reused embeddings (0 tokens used)`, "success");
+                input.value = "";
+                const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+                if (clearBtn) clearBtn.classList.add("hidden");
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
             showToast("YouTube video accepted! Indexing transcript in background...", "info");
             input.value = "";
             const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
@@ -1428,7 +1512,7 @@ async function handleYouTubeIngest() {
     } finally {
         if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm">subtitles</span><span>Transcribe & Index</span>';
+            submitBtn.innerHTML = '<span>Fetch</span><span class="material-symbols-rounded text-xs">arrow_forward</span>';
         }
     }
 }
@@ -1447,7 +1531,7 @@ async function handleGitHubIngest() {
     try {
         if (submitBtn) {
             submitBtn.disabled = true;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm animate-spin">progress_activity</span><span>Ingesting...</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-xs animate-spin">progress_activity</span>';
         }
 
         await ensureConversationForIngest("GitHub Repository Research");
@@ -1460,6 +1544,17 @@ async function handleGitHubIngest() {
 
         const data = await response.json();
         if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ Repository docs already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                input.value = "";
+                const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+                if (clearBtn) clearBtn.classList.add("hidden");
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
             showToast("GitHub repository accepted! Indexing docs in background...", "info");
             input.value = "";
             const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
@@ -1475,7 +1570,7 @@ async function handleGitHubIngest() {
     } finally {
         if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm">folder_zip</span><span>Ingest Docs & Tree</span>';
+            submitBtn.innerHTML = '<span>Ingest</span><span class="material-symbols-rounded text-xs">arrow_forward</span>';
         }
     }
 }

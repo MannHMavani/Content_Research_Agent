@@ -10,6 +10,7 @@ from backend.database.database import (
 )
 from langchain_core.messages import HumanMessage, AIMessage
 from backend.utils.dependencies import get_current_user, get_current_user_ws
+from backend.services.auto_titling import maybe_auto_title_conversation
 
 router = APIRouter(
     prefix="/tools", 
@@ -61,13 +62,19 @@ async def run_agent(message: str, force_mode: str = None, conversation_id: int =
         result = await research_agent.ainvoke(initial_state)
         
         # Save to DB if conversation is valid
+        new_title = None
         if conversation_id:
             await add_message(conversation_id, "user", message)
             await add_message(conversation_id, "bot", result["generation"])
+            if workspace_id:
+                new_title = await maybe_auto_title_conversation(conversation_id, workspace_id, message)
 
         return success_response(
             message="Answer Fetched Successful",
-            data={"answer": result["generation"]}
+            data={
+                "answer": result["generation"],
+                "title": new_title
+            }
         )
     except HTTPException:
         raise
@@ -257,6 +264,14 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
             if conversation_id and full_response:
                 await add_message(conversation_id, "user", message)
                 await add_message(conversation_id, "bot", full_response)
+                # Check for auto-titling if this is the first exchange
+                new_title = await maybe_auto_title_conversation(conversation_id, workspace_id, message)
+                if new_title:
+                    await websocket.send_json({
+                        "type": "title_updated",
+                        "conversation_id": conversation_id,
+                        "title": new_title
+                    })
 
             # Inform frontend generation is finished and send the complete response text
             await websocket.send_json({"type": "end", "text": full_response})
