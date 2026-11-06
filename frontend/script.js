@@ -582,67 +582,27 @@ function addFileCard(filename) {
     const existing = Array.from(list.querySelectorAll("p[title]")).find(p => p.getAttribute("title") === filename);
     if (existing) return;
 
-    const ext = filename.split('.').pop().toLowerCase();
-    let icon = "description";
-    let iconColorClass = "text-brand-600 dark:text-brand-400";
-    let bgColorClass = "bg-brand-500/10 border-brand-500/20";
-
-    if (filename.startsWith("web_")) {
-        icon = "public";
-        iconColorClass = "text-teal-600 dark:text-teal-400";
-        bgColorClass = "bg-teal-500/10 border-teal-500/20";
-    } else if (filename.startsWith("youtube_")) {
-        icon = "smart_display";
-        iconColorClass = "text-rose-600 dark:text-rose-400";
-        bgColorClass = "bg-rose-500/10 border-rose-500/20";
-    } else if (filename.startsWith("github_")) {
-        icon = "terminal";
-        iconColorClass = "text-purple-600 dark:text-purple-400";
-        bgColorClass = "bg-purple-500/10 border-purple-500/20";
-    } else if (ext === "pdf") {
-        icon = "picture_as_pdf";
-        iconColorClass = "text-rose-600 dark:text-rose-400";
-        bgColorClass = "bg-rose-500/10 border-rose-500/20";
-    } else if (["docx", "doc", "txt", "md"].includes(ext)) {
-        icon = "article";
-        iconColorClass = "text-blue-600 dark:text-blue-400";
-        bgColorClass = "bg-blue-500/10 border-blue-500/20";
-    } else if (["xlsx", "xls", "csv"].includes(ext)) {
-        icon = "table_chart";
-        iconColorClass = "text-emerald-600 dark:text-emerald-400";
-        bgColorClass = "bg-emerald-500/10 border-emerald-500/20";
-    } else if (ext === "pptx") {
-        icon = "slideshow";
-        iconColorClass = "text-orange-600 dark:text-orange-400";
-        bgColorClass = "bg-orange-500/10 border-orange-500/20";
-    } else if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) {
-        icon = "image";
-        iconColorClass = "text-amber-600 dark:text-amber-400";
-        bgColorClass = "bg-amber-500/10 border-amber-500/20";
-    } else if (["mp3", "wav", "m4a"].includes(ext)) {
-        icon = "audiotrack";
-        iconColorClass = "text-indigo-600 dark:text-indigo-400";
-        bgColorClass = "bg-indigo-500/10 border-indigo-500/20";
-    } else if (["mp4", "mov", "mkv"].includes(ext)) {
-        icon = "video_library";
-        iconColorClass = "text-cyan-600 dark:text-cyan-400";
-        bgColorClass = "bg-cyan-500/10 border-cyan-500/20";
-    }
+    const meta = getIngestChannelMeta(filename);
 
     const card = document.createElement("div");
-    card.className = "glass-card border border-slate-200 dark:border-white/5 rounded-xl p-3 flex items-center gap-3 animate-in fade-in slide-in-from-bottom-2 duration-300 hover:border-brand-500/30 transition-all group/card relative overflow-hidden";
+    card.className = "apple-card-spring glass-card border border-slate-200/90 dark:border-white/10 rounded-2xl p-2.5 flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2 duration-300 hover:border-indigo-400/50 hover:shadow-[0_2px_12px_rgba(0,0,0,0.04)] transition-all group/card relative overflow-hidden";
     card.innerHTML = `
-        <div class="w-8 h-8 rounded-lg ${bgColorClass} border flex items-center justify-center flex-shrink-0">
-            <span class="material-symbols-rounded ${iconColorClass} text-base">${icon}</span>
+        <div class="w-7 h-7 rounded-xl ${meta.tagBg} flex items-center justify-center shrink-0">
+            <span class="material-symbols-rounded ${meta.iconColor} text-base">${meta.icon}</span>
         </div>
         <div class="flex-1 min-w-0">
-            <p class="text-xs font-semibold text-slate-700 dark:text-slate-100 truncate pr-6" title="${filename}">${filename}</p>
-            <p class="text-[9px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-bold">
-                <span class="w-1.5 h-1.5 bg-emerald-500 rounded-full animate-pulse"></span> Ready
-            </p>
+            <div class="flex items-center gap-1.5">
+                <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate pr-6" title="${filename}">${meta.cleanName}</p>
+            </div>
+            <div class="flex items-center gap-1.5 mt-0.5">
+                <span class="text-[8.5px] font-bold px-1.5 py-0.2 rounded-md ${meta.tagBg} uppercase tracking-wider">${meta.tag}</span>
+                <span class="text-[9px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-semibold">
+                    <span class="w-1.5 h-1.5 bg-emerald-500 rounded-full"></span> Ready
+                </span>
+            </div>
         </div>
         <button onclick="deleteFileWorkspace(event, '${filename}', this.closest('.glass-card'))" 
-                class="absolute right-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 opacity-0 group-hover/card:opacity-100 transition-all duration-200" 
+                class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 opacity-0 group-hover/card:opacity-100 transition-all duration-200" 
                 title="Remove File">
             <span class="material-symbols-rounded text-base">delete</span>
         </button>
@@ -807,35 +767,72 @@ async function handleFileUpload(files) {
 }
 
 // ==========================================
-// REAL-TIME INGESTION STREAMING (SSE)
+// REAL-TIME INGESTION STREAMING (SSE) - APPLE MINIMALIST
 // ==========================================
 
 function getIngestChannelMeta(filename) {
     let cleanName = filename;
+    let tag = "FILE";
     let icon = "description";
-    let iconColor = "text-brand-500";
-    let iconBg = "bg-brand-500/10 border-brand-500/20";
+    let iconColor = "text-indigo-600 dark:text-indigo-400";
+    let tagBg = "bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/80 dark:border-indigo-500/20 text-indigo-700 dark:text-indigo-300";
+
+    const ext = filename.split('.').pop().toLowerCase();
 
     if (filename.startsWith("youtube_")) {
+        tag = "YouTube";
         icon = "smart_display";
-        iconColor = "text-rose-500";
-        iconBg = "bg-rose-500/10 border-rose-500/20";
+        iconColor = "text-rose-600 dark:text-rose-400";
+        tagBg = "bg-rose-50 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20 text-rose-700 dark:text-rose-300";
         const parts = filename.replace(/^youtube_[^_]+_/, "").replace(/_\d+\.md$/, "");
         cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
     } else if (filename.startsWith("web_")) {
+        tag = "Web";
         icon = "public";
-        iconColor = "text-teal-500";
-        iconBg = "bg-teal-500/10 border-teal-500/20";
+        iconColor = "text-sky-600 dark:text-sky-400";
+        tagBg = "bg-sky-50 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-500/20 text-sky-700 dark:text-sky-300";
         const parts = filename.replace(/^web_[^_]+_/, "").replace(/_\d+\.md$/, "");
         cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
     } else if (filename.startsWith("github_")) {
+        tag = "GitHub";
         icon = "terminal";
-        iconColor = "text-purple-500";
-        iconBg = "bg-purple-500/10 border-purple-500/20";
+        iconColor = "text-purple-600 dark:text-purple-400";
+        tagBg = "bg-purple-50 dark:bg-purple-500/10 border border-purple-200/80 dark:border-purple-500/20 text-purple-700 dark:text-purple-300";
         const parts = filename.replace(/^github_/, "").replace(/_\d+\.md$/, "");
         cleanName = parts.replace(/_/g, "/");
+    } else if (ext === "pdf") {
+        tag = "PDF";
+        icon = "picture_as_pdf";
+        iconColor = "text-indigo-600 dark:text-indigo-400";
+        tagBg = "bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/80 dark:border-indigo-500/20 text-indigo-700 dark:text-indigo-300";
+    } else if (["docx", "doc", "txt", "md"].includes(ext)) {
+        tag = "Doc";
+        icon = "article";
+        iconColor = "text-blue-600 dark:text-blue-400";
+        tagBg = "bg-blue-50 dark:bg-blue-500/10 border border-blue-200/80 dark:border-blue-500/20 text-blue-700 dark:text-blue-300";
+    } else if (["xlsx", "xls", "csv"].includes(ext)) {
+        tag = "Data";
+        icon = "table_chart";
+        iconColor = "text-emerald-600 dark:text-emerald-400";
+        tagBg = "bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20 text-emerald-700 dark:text-emerald-300";
+    } else if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) {
+        tag = "Image";
+        icon = "image";
+        iconColor = "text-amber-600 dark:text-amber-400";
+        tagBg = "bg-amber-50 dark:bg-amber-500/10 border border-amber-200/80 dark:border-amber-500/20 text-amber-700 dark:text-amber-300";
+    } else if (["mp3", "wav", "m4a"].includes(ext)) {
+        tag = "Audio";
+        icon = "audiotrack";
+        iconColor = "text-violet-600 dark:text-violet-400";
+        tagBg = "bg-violet-50 dark:bg-violet-500/10 border border-violet-200/80 dark:border-violet-500/20 text-violet-700 dark:text-violet-300";
+    } else if (["mp4", "mov", "mkv"].includes(ext)) {
+        tag = "Video";
+        icon = "video_library";
+        iconColor = "text-cyan-600 dark:text-cyan-400";
+        tagBg = "bg-cyan-50 dark:bg-cyan-500/10 border border-cyan-200/80 dark:border-cyan-500/20 text-cyan-700 dark:text-cyan-300";
     }
-    return { cleanName, icon, iconColor, iconBg };
+
+    return { cleanName, tag, icon, iconColor, tagBg };
 }
 
 function updateActiveIngestionTrayCount() {
@@ -853,6 +850,67 @@ function updateActiveIngestionTrayCount() {
     }
 }
 
+function updateCardPipelineStepper(card, stage, progress) {
+    if (!card) return;
+    const sExtract = card.querySelector(".stage-extract");
+    const sChunk = card.querySelector(".stage-chunk");
+    const sVector = card.querySelector(".stage-vector");
+    const sGraph = card.querySelector(".stage-graph");
+
+    const steps = [
+        { el: sExtract, num: 1, label: "Extract" },
+        { el: sChunk, num: 2, label: "Chunk" },
+        { el: sVector, num: 3, label: "Embed" },
+        { el: sGraph, num: 4, label: "Graph" }
+    ];
+
+    // Determine state for each step: 0 = pending, 1 = active, 2 = done
+    let stepStates = [0, 0, 0, 0];
+    const upperStage = (stage || "").toUpperCase();
+
+    if (upperStage === "COMPLETED" || progress >= 100) {
+        stepStates = [2, 2, 2, 2];
+    } else if (upperStage === "GRAPH_RAG" || progress >= 85) {
+        stepStates = [2, 2, 2, 1];
+    } else if (upperStage === "VECTORIZING" || progress >= 65) {
+        stepStates = [2, 2, 1, 0];
+    } else if (upperStage === "CHUNKING" || upperStage === "STORING_DOCS" || progress >= 40) {
+        stepStates = [2, 1, 0, 0];
+    } else {
+        // QUEUED or EXTRACTING
+        stepStates = [1, 0, 0, 0];
+    }
+
+    steps.forEach((s, idx) => {
+        if (!s.el) return;
+        const state = stepStates[idx];
+        const dot = s.el.querySelector(".stage-dot");
+
+        if (state === 2) {
+            // Completed (Apple Mint)
+            s.el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9.5px] font-semibold transition-all duration-300 text-emerald-700 dark:text-emerald-300 bg-emerald-50/90 dark:bg-emerald-500/15 border border-emerald-200/70 dark:border-emerald-500/25";
+            if (dot) {
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[9px] font-bold";
+                dot.innerHTML = `<span class="material-symbols-rounded text-[10px] leading-none">check</span>`;
+            }
+        } else if (state === 1) {
+            // Active (Apple Soft Indigo Pulsing)
+            s.el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9.5px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-xs";
+            if (dot) {
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse";
+                dot.textContent = s.num;
+            }
+        } else {
+            // Pending (Muted Pastel Slate)
+            s.el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9.5px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent";
+            if (dot) {
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium";
+                dot.textContent = s.num;
+            }
+        }
+    });
+}
+
 function trackIngestionProgress(taskId, filename) {
     const list = document.getElementById("active-ingestions-list");
     const meta = getIngestChannelMeta(filename);
@@ -862,33 +920,83 @@ function trackIngestionProgress(taskId, filename) {
     if (!card && list) {
         card = document.createElement("div");
         card.id = cardId;
-        card.className = "p-3 rounded-2xl bg-white/95 dark:bg-slate-900/85 border border-slate-200/90 dark:border-white/10 shadow-sm backdrop-blur-md transition-all duration-300";
+        card.className = "apple-card-spring p-3 rounded-2xl bg-white/95 dark:bg-slate-900/85 border border-slate-200/90 dark:border-white/10 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.04)] dark:shadow-[0_4px_24px_-6px_rgba(0,0,0,0.4)] backdrop-blur-xl mb-2.5 relative overflow-hidden group";
         card.innerHTML = `
-            <div class="flex items-center justify-between gap-2 mb-1.5">
+            <div class="flex items-center justify-between gap-2 mb-2">
                 <div class="flex items-center gap-2 min-w-0 flex-1">
-                    <div class="w-7 h-7 rounded-lg ${meta.iconBg} border flex items-center justify-center shrink-0">
-                        <span class="material-symbols-rounded ${meta.iconColor} text-sm">${meta.icon}</span>
+                    <div class="w-7 h-7 rounded-xl ${meta.tagBg} flex items-center justify-center shrink-0 shadow-xs">
+                        <span class="material-symbols-rounded ${meta.iconColor} text-base">${meta.icon}</span>
                     </div>
                     <div class="min-w-0 flex-1">
-                        <p class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${meta.cleanName}</p>
+                        <div class="flex items-center gap-1.5">
+                            <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${meta.cleanName}</p>
+                            <span class="px-1.5 py-0.2 rounded-md ${meta.tagBg} text-[8.5px] font-bold tracking-wider shrink-0 uppercase">${meta.tag}</span>
+                        </div>
                     </div>
                 </div>
-                <span class="task-pct text-[11px] font-mono font-bold text-brand-600 dark:text-brand-400">5%</span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <span class="task-timer text-[10px] font-mono text-slate-400 dark:text-slate-500 font-medium">0.0s</span>
+                    <span class="task-pct px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/60 dark:border-indigo-500/20 text-[10px] font-mono font-bold text-indigo-600 dark:text-indigo-400">5%</span>
+                </div>
             </div>
-            <div class="w-full h-1 bg-slate-100 dark:bg-white/5 rounded-full overflow-hidden my-2">
-                <div class="task-bar h-full rounded-full bg-gradient-to-r from-brand-500 via-indigo-500 to-violet-500 transition-all duration-300 ease-out" style="width: 5%"></div>
+
+            <!-- Apple Liquid Progress Bar -->
+            <div class="w-full h-1.5 bg-slate-100 dark:bg-white/5 rounded-full overflow-hidden p-[1px] my-2">
+                <div class="task-bar apple-progress-bar" style="width: 5%"></div>
             </div>
-            <div class="flex items-center justify-between text-[10.5px] text-slate-400 dark:text-slate-500">
-                <span class="task-msg truncate">Queued for indexing...</span>
-                <span class="task-icon material-symbols-rounded text-xs text-brand-500 animate-spin shrink-0">progress_activity</span>
+
+            <!-- 4-Stage Micro-Pipeline Stepper -->
+            <div class="task-stepper grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-50/80 dark:bg-white/[0.03] border border-slate-200/50 dark:border-white/5 my-2">
+                <div class="stage-step stage-extract flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9.5px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-xs">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse">1</span>
+                    <span class="truncate">Extract</span>
+                </div>
+                <div class="stage-step stage-chunk flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9.5px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">2</span>
+                    <span class="truncate">Chunk</span>
+                </div>
+                <div class="stage-step stage-vector flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9.5px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">3</span>
+                    <span class="truncate">Embed</span>
+                </div>
+                <div class="stage-step stage-graph flex items-center justify-center gap-1 py-1 px-0.5 rounded-lg text-[9.5px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium">4</span>
+                    <span class="truncate">Graph</span>
+                </div>
+            </div>
+
+            <!-- Footer: Live Stage Message & Spinner -->
+            <div class="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400 pt-0.5">
+                <span class="task-msg truncate max-w-[210px]">Queued for indexing...</span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <span class="task-icon material-symbols-rounded text-xs text-indigo-500 animate-spin">progress_activity</span>
+                </div>
             </div>
         `;
         list.appendChild(card);
         updateActiveIngestionTrayCount();
     }
 
+    const startTime = performance.now();
     let isCompleted = false;
     let sseSource = null;
+
+    const timerInterval = setInterval(() => {
+        if (isCompleted) {
+            clearInterval(timerInterval);
+            return;
+        }
+        const currentCard = document.getElementById(cardId);
+        if (!currentCard) {
+            clearInterval(timerInterval);
+            return;
+        }
+        const timerEl = currentCard.querySelector(".task-timer");
+        if (timerEl) {
+            const secs = ((performance.now() - startTime) / 1000).toFixed(1);
+            timerEl.textContent = `${secs}s`;
+        }
+    }, 100);
 
     try {
         const streamUrl = `${API_URL}/ingestion/stream/${taskId}`;
@@ -908,6 +1016,8 @@ function trackIngestionProgress(taskId, filename) {
                 if (pctEl && data.progress >= 0) pctEl.textContent = `${data.progress}%`;
                 if (barEl && data.progress >= 0) barEl.style.width = `${data.progress}%`;
                 if (msgEl && data.message) msgEl.textContent = data.message;
+
+                updateCardPipelineStepper(currentCard, data.stage, data.progress);
             } catch (err) {
                 console.error("Error parsing progress SSE event:", err);
             }
@@ -915,25 +1025,32 @@ function trackIngestionProgress(taskId, filename) {
 
         sseSource.addEventListener("complete", (e) => {
             isCompleted = true;
+            clearInterval(timerInterval);
             if (sseSource) sseSource.close();
 
             let data = {};
             try { if (e.data) data = JSON.parse(e.data); } catch (_) {}
 
+            const totalSecs = ((performance.now() - startTime) / 1000).toFixed(1);
             const currentCard = document.getElementById(cardId);
             if (currentCard) {
                 const pctEl = currentCard.querySelector(".task-pct");
                 const barEl = currentCard.querySelector(".task-bar");
                 const msgEl = currentCard.querySelector(".task-msg");
                 const iconEl = currentCard.querySelector(".task-icon");
+                const timerEl = currentCard.querySelector(".task-timer");
 
+                if (timerEl) {
+                    timerEl.textContent = `⏱ ${totalSecs}s`;
+                    timerEl.className = "task-timer text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold";
+                }
                 if (pctEl) {
-                    pctEl.textContent = "100%";
-                    pctEl.className = "task-pct text-[11px] font-mono font-bold text-emerald-500";
+                    pctEl.textContent = "✓ Ready";
+                    pctEl.className = "task-pct px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400";
                 }
                 if (barEl) {
                     barEl.style.width = "100%";
-                    barEl.className = "task-bar h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 transition-all duration-300";
+                    barEl.className = "task-bar apple-progress-bar apple-progress-bar-success";
                 }
                 if (msgEl) msgEl.textContent = data.message || "Indexing complete";
                 if (iconEl) {
@@ -941,42 +1058,50 @@ function trackIngestionProgress(taskId, filename) {
                     iconEl.className = "task-icon material-symbols-rounded text-xs text-emerald-500 shrink-0";
                 }
 
-                showToast(`Successfully indexed ${meta.cleanName} (${data.chunks_processed || 0} chunks)`, "success");
+                currentCard.className = "apple-card-spring p-3 rounded-2xl bg-emerald-50/40 dark:bg-emerald-950/20 border border-emerald-300/80 dark:border-emerald-500/30 shadow-[0_4px_20px_-4px_rgba(16,185,129,0.1)] backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+                updateCardPipelineStepper(currentCard, "COMPLETED", 100);
+
+                showToast(`Indexed ${meta.cleanName} (${data.chunks_processed || 0} chunks in ${totalSecs}s)`, "success");
                 addFileCard(filename);
                 if (typeof updateKnowledgeGraphBadge === 'function') {
                     updateKnowledgeGraphBadge(currentConversationId);
                 }
 
                 setTimeout(() => {
-                    currentCard.classList.add("opacity-0", "-translate-y-2");
+                    currentCard.style.transform = "translateY(-6px) scale(0.98)";
+                    currentCard.style.opacity = "0";
                     setTimeout(() => {
                         currentCard.remove();
                         updateActiveIngestionTrayCount();
-                    }, 300);
-                }, 800);
+                    }, 400);
+                }, 1200);
             }
         });
 
         sseSource.addEventListener("error", (e) => {
             if (isCompleted) return;
             console.warn("SSE connection error for task", taskId, e);
+            clearInterval(timerInterval);
             if (sseSource) sseSource.close();
 
             // Seamless fallback to polling
-            pollTaskStatus(taskId, filename);
+            pollTaskStatus(taskId, filename, startTime);
         });
 
     } catch (err) {
         console.warn("Could not initiate EventSource, falling back to polling:", err);
-        pollTaskStatus(taskId, filename);
+        clearInterval(timerInterval);
+        pollTaskStatus(taskId, filename, startTime);
     }
 }
 
-async function pollTaskStatus(taskId, filename) {
+async function pollTaskStatus(taskId, filename, existingStartTime) {
     const pollInterval = 2000;
     const maxRetries = 150; // up to 5 minutes
     let retries = 0;
     const cardId = `ingestion-task-${taskId}`;
+    const startTime = existingStartTime || performance.now();
+    const meta = getIngestChannelMeta(filename);
 
     const poll = async () => {
         try {
@@ -984,26 +1109,100 @@ async function pollTaskStatus(taskId, filename) {
             const data = await resp.json();
             if (resp.ok && data.status === 200 && data.data) {
                 const task = data.data;
-                if (task.status === "COMPLETED") {
-                    showToast(`Successfully indexed ${filename} (${task.chunks_processed || 0} chunks)`, "success");
-                    addFileCard(filename);
-                    if (typeof updateKnowledgeGraphBadge === 'function') {
-                        updateKnowledgeGraphBadge(currentConversationId);
+                const currentCard = document.getElementById(cardId);
+
+                if (currentCard) {
+                    const timerEl = currentCard.querySelector(".task-timer");
+                    if (timerEl) {
+                        const secs = ((performance.now() - startTime) / 1000).toFixed(1);
+                        timerEl.textContent = `${secs}s`;
                     }
-                    const currentCard = document.getElementById(cardId);
+                }
+
+                if (task.status === "COMPLETED") {
+                    const totalSecs = ((performance.now() - startTime) / 1000).toFixed(1);
                     if (currentCard) {
-                        currentCard.remove();
-                        updateActiveIngestionTrayCount();
+                        const pctEl = currentCard.querySelector(".task-pct");
+                        const barEl = currentCard.querySelector(".task-bar");
+                        const msgEl = currentCard.querySelector(".task-msg");
+                        const iconEl = currentCard.querySelector(".task-icon");
+                        const timerEl = currentCard.querySelector(".task-timer");
+
+                        if (timerEl) {
+                            timerEl.textContent = `⏱ ${totalSecs}s`;
+                            timerEl.className = "task-timer text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold";
+                        }
+                        if (pctEl) {
+                            pctEl.textContent = "✓ Ready";
+                            pctEl.className = "task-pct px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400";
+                        }
+                        if (barEl) {
+                            barEl.style.width = "100%";
+                            barEl.className = "task-bar apple-progress-bar apple-progress-bar-success";
+                        }
+                        if (msgEl) msgEl.textContent = `Indexed ${task.chunks_processed || 0} chunks`;
+                        if (iconEl) {
+                            iconEl.textContent = "check_circle";
+                            iconEl.className = "task-icon material-symbols-rounded text-xs text-emerald-500 shrink-0";
+                        }
+
+                        currentCard.className = "apple-card-spring p-3 rounded-2xl bg-emerald-50/40 dark:bg-emerald-950/20 border border-emerald-300/80 dark:border-emerald-500/30 shadow-[0_4px_20px_-4px_rgba(16,185,129,0.1)] backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+                        updateCardPipelineStepper(currentCard, "COMPLETED", 100);
+
+                        showToast(`Indexed ${meta.cleanName} (${task.chunks_processed || 0} chunks in ${totalSecs}s)`, "success");
+                        addFileCard(filename);
+                        if (typeof updateKnowledgeGraphBadge === 'function') {
+                            updateKnowledgeGraphBadge(currentConversationId);
+                        }
+
+                        setTimeout(() => {
+                            currentCard.style.transform = "translateY(-6px) scale(0.98)";
+                            currentCard.style.opacity = "0";
+                            setTimeout(() => {
+                                currentCard.remove();
+                                updateActiveIngestionTrayCount();
+                            }, 400);
+                        }, 1200);
+                    } else {
+                        showToast(`Successfully indexed ${filename} (${task.chunks_processed || 0} chunks)`, "success");
+                        addFileCard(filename);
+                        if (typeof updateKnowledgeGraphBadge === 'function') {
+                            updateKnowledgeGraphBadge(currentConversationId);
+                        }
                     }
                     return;
                 } else if (task.status === "FAILED") {
                     showToast(`Failed to process ${filename}: ${task.error_message || 'Processing error'}`, "error");
-                    const currentCard = document.getElementById(cardId);
                     if (currentCard) {
-                        currentCard.remove();
-                        updateActiveIngestionTrayCount();
+                        currentCard.className = "apple-card-spring p-3 rounded-2xl bg-rose-50/60 dark:bg-rose-950/30 border border-rose-300/80 dark:border-rose-500/30 shadow-sm backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+                        const msgEl = currentCard.querySelector(".task-msg");
+                        if (msgEl) msgEl.textContent = task.error_message || "Ingestion failed";
+                        const iconEl = currentCard.querySelector(".task-icon");
+                        if (iconEl) {
+                            iconEl.textContent = "error";
+                            iconEl.className = "task-icon material-symbols-rounded text-xs text-rose-500 shrink-0";
+                        }
+                        const pctEl = currentCard.querySelector(".task-pct");
+                        if (pctEl) {
+                            pctEl.textContent = "Failed";
+                            pctEl.className = "task-pct px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-[10px] font-bold";
+                        }
+                        setTimeout(() => {
+                            currentCard.remove();
+                            updateActiveIngestionTrayCount();
+                        }, 5000);
                     }
                     return;
+                } else {
+                    // Task still processing
+                    if (currentCard) {
+                        const pct = Math.min(85, 20 + retries * 5);
+                        const pctEl = currentCard.querySelector(".task-pct");
+                        const barEl = currentCard.querySelector(".task-bar");
+                        if (pctEl) pctEl.textContent = `${pct}%`;
+                        if (barEl) barEl.style.width = `${pct}%`;
+                        updateCardPipelineStepper(currentCard, "PROCESSING", pct);
+                    }
                 }
             }
         } catch (e) {
@@ -1108,11 +1307,11 @@ function switchIngestTab(tab) {
         if (!btn || !panel) return;
 
         if (t === tab) {
-            btn.className = "py-1 px-1 rounded-lg bg-white dark:bg-slate-700 text-brand-600 dark:text-white shadow-sm flex flex-col items-center gap-0.5 transition-all";
+            btn.className = "py-1.5 px-1 rounded-xl bg-white dark:bg-white/10 text-indigo-600 dark:text-white shadow-[0_2px_8px_rgba(0,0,0,0.06)] dark:shadow-[0_2px_10px_rgba(0,0,0,0.4)] flex flex-col items-center gap-0.5 transition-all font-semibold";
             panel.classList.remove("hidden");
             panel.classList.add("block");
         } else {
-            btn.className = "py-1 px-1 rounded-lg hover:text-slate-800 dark:hover:text-slate-200 flex flex-col items-center gap-0.5 transition-all";
+            btn.className = "py-1.5 px-1 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/40 dark:hover:bg-white/5 flex flex-col items-center gap-0.5 transition-all";
             panel.classList.remove("block");
             panel.classList.add("hidden");
         }

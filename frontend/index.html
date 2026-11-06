@@ -493,6 +493,35 @@
             border-color: #8b5cf6 !important;
             box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.2) !important;
         }
+
+        /* ============================================================ */
+        /* APPLE MINIMALIST INGESTION PIPELINE & REAL-TIME STREAMING    */
+        /* ============================================================ */
+        @keyframes apple-shimmer {
+            0% { background-position: 200% 0; }
+            100% { background-position: -200% 0; }
+        }
+
+        .apple-progress-bar {
+            height: 100%;
+            border-radius: 9999px;
+            background: linear-gradient(90deg, #6366f1 0%, #8b5cf6 30%, #38bdf8 65%, #6366f1 100%);
+            background-size: 200% 100%;
+            animation: apple-shimmer 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+            box-shadow: 0 0 12px rgba(99, 102, 241, 0.35);
+            transition: width 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .apple-progress-bar-success {
+            background: linear-gradient(90deg, #10b981 0%, #14b8a6 50%, #059669 100%);
+            box-shadow: 0 0 12px rgba(16, 185, 129, 0.35);
+            animation: none;
+            transition: width 0.3s ease-out;
+        }
+
+        .apple-card-spring {
+            transition: transform 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.45s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.3s ease, background-color 0.3s ease;
+        }
     </style>
 </head>
 <body class="bg-slate-50 dark:bg-slateDark-950 text-slate-800 dark:text-gray-200 h-screen flex antialiased overflow-hidden font-sans relative transition-colors duration-300">
@@ -784,20 +813,20 @@
                 </div>
 
                 <!-- Channel Selector Tabs -->
-                <div class="grid grid-cols-4 gap-1 p-1 bg-slate-200/60 dark:bg-slate-800 rounded-xl text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                    <button id="ingest-tab-btn-file" onclick="switchIngestTab('file')" class="py-1 px-1 rounded-lg bg-white dark:bg-slate-700 text-brand-600 dark:text-white shadow-sm flex flex-col items-center gap-0.5 transition-all">
+                <div class="grid grid-cols-4 gap-1 p-1 bg-slate-200/50 dark:bg-white/[0.04] border border-slate-200/60 dark:border-white/5 rounded-2xl text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    <button id="ingest-tab-btn-file" onclick="switchIngestTab('file')" class="py-1.5 px-1 rounded-xl bg-white dark:bg-white/10 text-indigo-600 dark:text-white shadow-[0_2px_8px_rgba(0,0,0,0.06)] dark:shadow-[0_2px_10px_rgba(0,0,0,0.4)] flex flex-col items-center gap-0.5 transition-all font-semibold">
                         <span class="material-symbols-rounded text-base">upload_file</span>
                         <span class="text-[9px]">File</span>
                     </button>
-                    <button id="ingest-tab-btn-web" onclick="switchIngestTab('web')" class="py-1 px-1 rounded-lg hover:text-slate-800 dark:hover:text-slate-200 flex flex-col items-center gap-0.5 transition-all">
+                    <button id="ingest-tab-btn-web" onclick="switchIngestTab('web')" class="py-1.5 px-1 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/40 dark:hover:bg-white/5 flex flex-col items-center gap-0.5 transition-all">
                         <span class="material-symbols-rounded text-base">public</span>
                         <span class="text-[9px]">Web</span>
                     </button>
-                    <button id="ingest-tab-btn-youtube" onclick="switchIngestTab('youtube')" class="py-1 px-1 rounded-lg hover:text-slate-800 dark:hover:text-slate-200 flex flex-col items-center gap-0.5 transition-all">
+                    <button id="ingest-tab-btn-youtube" onclick="switchIngestTab('youtube')" class="py-1.5 px-1 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/40 dark:hover:bg-white/5 flex flex-col items-center gap-0.5 transition-all">
                         <span class="material-symbols-rounded text-base">smart_display</span>
                         <span class="text-[9px]">YouTube</span>
                     </button>
-                    <button id="ingest-tab-btn-github" onclick="switchIngestTab('github')" class="py-1 px-1 rounded-lg hover:text-slate-800 dark:hover:text-slate-200 flex flex-col items-center gap-0.5 transition-all">
+                    <button id="ingest-tab-btn-github" onclick="switchIngestTab('github')" class="py-1.5 px-1 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/40 dark:hover:bg-white/5 flex flex-col items-center gap-0.5 transition-all">
                         <span class="material-symbols-rounded text-base">terminal</span>
                         <span class="text-[9px]">GitHub</span>
                     </button>
@@ -865,18 +894,18 @@
                 </div>
 
                 <!-- Live Ingestions Tray -->
-                <div id="active-ingestions-tray" class="space-y-2 mb-3 hidden transition-all duration-300">
-                    <div class="flex items-center justify-between px-1 mb-1.5">
-                        <span class="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+                <div id="active-ingestions-tray" class="space-y-2 mb-3.5 hidden transition-all duration-300">
+                    <div class="flex items-center justify-between px-1.5 mb-1.5">
+                        <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
                             <span class="relative flex h-2 w-2">
-                                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-brand-400 opacity-75"></span>
-                                <span class="relative inline-flex rounded-full h-2 w-2 bg-brand-500"></span>
+                                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>
+                                <span class="relative inline-flex rounded-full h-2 w-2 bg-indigo-500"></span>
                             </span>
-                            Processing Knowledge
+                            Live Pipeline
                         </span>
-                        <span id="active-ingestions-count" class="text-[10px] font-mono text-brand-600 dark:text-brand-400 font-bold px-2 py-0.5 rounded-full bg-brand-500/10 border border-brand-500/20">1 Active</span>
+                        <span id="active-ingestions-count" class="text-[10px] font-mono text-indigo-600 dark:text-indigo-400 font-semibold px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/60 dark:border-indigo-500/20">1 Active</span>
                     </div>
-                    <div id="active-ingestions-list" class="space-y-2">
+                    <div id="active-ingestions-list" class="space-y-2.5">
                         <!-- Dynamic Progress Cards -->
                     </div>
                 </div>
