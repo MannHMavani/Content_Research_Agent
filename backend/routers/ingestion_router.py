@@ -1,8 +1,10 @@
 import os
 import shutil
 import time
+import json
 import logging
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Path, Depends, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from typing import Optional
 from backend.config.settings import settings
 from backend.schemas.api_models import (
@@ -14,6 +16,7 @@ from backend.schemas.api_models import (
 )
 from backend.utils.responses import success_response
 from backend.services.ingestion import process_document, process_document_background, reset_database
+from backend.services.progress_manager import progress_manager
 from backend.services.extractors.web_extractor import extract_web_article
 from backend.services.extractors.youtube_extractor import extract_youtube_transcript
 from backend.services.extractors.github_extractor import extract_github_repo_docs
@@ -310,6 +313,50 @@ async def get_task_status(task_id: int, current_user: dict = Depends(get_current
     return success_response(
         message=f"Task is {task['status']}",
         data=task
+    )
+
+@router.get("/stream/{task_id}")
+async def stream_task_progress(task_id: int, current_user: dict = Depends(get_current_user)):
+    """
+    Streams live ingestion progress events for a background task using Server-Sent Events (SSE).
+    Provides instant, zero-latency feedback on extraction, chunking, embedding, and GraphRAG.
+    """
+    workspace_id = get_workspace_id(current_user)
+    task = await get_document_task(task_id, workspace_id=workspace_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    async def sse_event_generator():
+        # If task is already completed or failed in database, emit terminal event immediately
+        if task["status"] in ("COMPLETED", "FAILED"):
+            payload = {
+                "task_id": task_id,
+                "stage": task["status"],
+                "progress": 100 if task["status"] == "COMPLETED" else 0,
+                "message": f"Task {task['status'].lower()}",
+                "status": task["status"],
+                "chunks_processed": task.get("chunks_processed", 0),
+                "error_message": task.get("error_message")
+            }
+            yield f"event: {task['status'].lower()}\ndata: {json.dumps(payload)}\n\n"
+            return
+
+        async for event in progress_manager.subscribe(task_id):
+            if event.get("stage") == "HEARTBEAT":
+                yield ": keepalive\n\n"
+                continue
+
+            event_type = "complete" if event.get("status") == "COMPLETED" else ("error" if event.get("status") == "FAILED" else "progress")
+            yield f"event: {event_type}\ndata: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(
+        sse_event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
     )
 
 

@@ -191,9 +191,21 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
         
     return doc_chunks
 
-async def process_document(file_path: str, workspace_id: int, conversation_id: int = None) -> int:
+from backend.services.progress_manager import progress_manager
+
+async def process_document(file_path: str, workspace_id: int, conversation_id: int = None, task_id: int = None) -> int:
     ext = os.path.splitext(file_path)[1].lower()
+    filename = os.path.basename(file_path)
     from langchain_core.documents import Document
+    
+    if task_id:
+        await progress_manager.publish(
+            task_id, 
+            stage="EXTRACTING", 
+            progress=20, 
+            message=f"Extracting content from {filename}...", 
+            status="PROCESSING"
+        )
     
     # 1. Multimodal File Ingestion Routing
     if ext in [".jpg", ".jpeg", ".png", ".webp"]:
@@ -229,6 +241,14 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
         if ext == ".pdf":
             try:
                 print("Running PDF image extraction pass...")
+                if task_id:
+                    await progress_manager.publish(
+                        task_id, 
+                        stage="EXTRACTING", 
+                        progress=35, 
+                        message="Processing PDF diagrams and visual elements...", 
+                        status="PROCESSING"
+                    )
                 visual_splits = await asyncio.to_thread(extract_and_caption_pdf_images, file_path)
                 if visual_splits:
                     print(f"Adding {len(visual_splits)} visual chunks to PDF document splits")
@@ -236,16 +256,42 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
             except Exception as e:
                 print(f"Error extracting visual chunks from PDF: {e}")
     
+    if task_id:
+        await progress_manager.publish(
+            task_id, 
+            stage="CHUNKING", 
+            progress=45, 
+            message=f"Created {len(splits)} semantic chunks", 
+            status="PROCESSING",
+            chunk_count=len(splits)
+        )
+
     # Inject conversation_id into all splits
     if conversation_id is not None:
         for split in splits:
             split.metadata["conversation_id"] = conversation_id
 
     # 3. Store in Postgres
+    if task_id:
+        await progress_manager.publish(
+            task_id, 
+            stage="STORING_DOCS", 
+            progress=60, 
+            message=f"Indexing {len(splits)} chunks in full-text search", 
+            status="PROCESSING"
+        )
     inserted_ids = await add_documents(splits, workspace_id)
     print(f"Added {len(splits)} chunks to local Postgres documents table")
     
     # 4. Store in Chroma Vector Store
+    if task_id:
+        await progress_manager.publish(
+            task_id, 
+            stage="VECTORIZING", 
+            progress=80, 
+            message="Generating vector embeddings in ChromaDB...", 
+            status="PROCESSING"
+        )
     try:
         from backend.database.vector_db import add_documents_to_vector_store
         await asyncio.to_thread(add_documents_to_vector_store, splits, workspace_id)
@@ -255,6 +301,14 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
         
     # 5. Extract and Store Knowledge Graph triplets (GraphRAG)
     if conversation_id is not None:
+        if task_id:
+            await progress_manager.publish(
+                task_id, 
+                stage="GRAPH_RAG", 
+                progress=92, 
+                message="Extracting Knowledge Graph relationships...", 
+                status="PROCESSING"
+            )
         print("Extracting knowledge graph triplets in parallel...")
         # Process key chunks to stay well within model rate limits
         target_splits = splits[:4]
@@ -270,7 +324,6 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
         await asyncio.gather(*(process_triplets_for_chunk(i, s) for i, s in enumerate(target_splits)))
         print(f"Graph extraction completed.")
 
-    
     return len(splits)
 
 async def reset_database(workspace_id: int):
@@ -307,9 +360,32 @@ async def process_document_background(task_id: int, file_path: str, workspace_id
     from backend.database.database import update_document_task_status
     try:
         await update_document_task_status(task_id, status="PROCESSING")
-        num_chunks = await process_document(file_path, workspace_id, conversation_id=conversation_id)
+        await progress_manager.publish(
+            task_id, 
+            stage="QUEUED", 
+            progress=5, 
+            message="Task started in background worker...", 
+            status="PROCESSING"
+        )
+        num_chunks = await process_document(file_path, workspace_id, conversation_id=conversation_id, task_id=task_id)
         await update_document_task_status(task_id, status="COMPLETED", chunks_processed=num_chunks)
+        await progress_manager.publish(
+            task_id, 
+            stage="COMPLETED", 
+            progress=100, 
+            message=f"Successfully indexed {num_chunks} chunks", 
+            status="COMPLETED",
+            chunks_processed=num_chunks
+        )
         print(f"Background task {task_id} completed successfully with {num_chunks} chunks.")
     except Exception as e:
         print(f"Background task {task_id} failed: {e}")
         await update_document_task_status(task_id, status="FAILED", error_message=str(e))
+        await progress_manager.publish(
+            task_id, 
+            stage="FAILED", 
+            progress=100, 
+            message=f"Ingestion failed: {str(e)}", 
+            status="FAILED",
+            error_message=str(e)
+        )
