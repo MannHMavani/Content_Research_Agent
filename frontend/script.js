@@ -790,7 +790,7 @@ async function handleFileUpload(files) {
         if (response.ok && data.status === 200) {
             showToast("Upload accepted! Processing in background...", "info");
             if (data.data && data.data.task_id) {
-                pollTaskStatus(data.data.task_id, data.data.filename);
+                trackIngestionProgress(data.data.task_id, data.data.filename);
             } else {
                 addFileCard(data.data.filename);
             }
@@ -806,10 +806,177 @@ async function handleFileUpload(files) {
     }
 }
 
+// ==========================================
+// REAL-TIME INGESTION STREAMING (SSE)
+// ==========================================
+
+function getIngestChannelMeta(filename) {
+    let cleanName = filename;
+    let icon = "description";
+    let iconColor = "text-brand-500";
+    let iconBg = "bg-brand-500/10 border-brand-500/20";
+
+    if (filename.startsWith("youtube_")) {
+        icon = "smart_display";
+        iconColor = "text-rose-500";
+        iconBg = "bg-rose-500/10 border-rose-500/20";
+        const parts = filename.replace(/^youtube_[^_]+_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    } else if (filename.startsWith("web_")) {
+        icon = "public";
+        iconColor = "text-teal-500";
+        iconBg = "bg-teal-500/10 border-teal-500/20";
+        const parts = filename.replace(/^web_[^_]+_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    } else if (filename.startsWith("github_")) {
+        icon = "terminal";
+        iconColor = "text-purple-500";
+        iconBg = "bg-purple-500/10 border-purple-500/20";
+        const parts = filename.replace(/^github_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, "/");
+    }
+    return { cleanName, icon, iconColor, iconBg };
+}
+
+function updateActiveIngestionTrayCount() {
+    const tray = document.getElementById("active-ingestions-tray");
+    const list = document.getElementById("active-ingestions-list");
+    const countBadge = document.getElementById("active-ingestions-count");
+    if (!tray || !list) return;
+
+    const count = list.children.length;
+    if (count > 0) {
+        tray.classList.remove("hidden");
+        if (countBadge) countBadge.textContent = `${count} Active`;
+    } else {
+        tray.classList.add("hidden");
+    }
+}
+
+function trackIngestionProgress(taskId, filename) {
+    const list = document.getElementById("active-ingestions-list");
+    const meta = getIngestChannelMeta(filename);
+
+    const cardId = `ingestion-task-${taskId}`;
+    let card = document.getElementById(cardId);
+    if (!card && list) {
+        card = document.createElement("div");
+        card.id = cardId;
+        card.className = "p-3 rounded-2xl bg-white/95 dark:bg-slate-900/85 border border-slate-200/90 dark:border-white/10 shadow-sm backdrop-blur-md transition-all duration-300";
+        card.innerHTML = `
+            <div class="flex items-center justify-between gap-2 mb-1.5">
+                <div class="flex items-center gap-2 min-w-0 flex-1">
+                    <div class="w-7 h-7 rounded-lg ${meta.iconBg} border flex items-center justify-center shrink-0">
+                        <span class="material-symbols-rounded ${meta.iconColor} text-sm">${meta.icon}</span>
+                    </div>
+                    <div class="min-w-0 flex-1">
+                        <p class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${meta.cleanName}</p>
+                    </div>
+                </div>
+                <span class="task-pct text-[11px] font-mono font-bold text-brand-600 dark:text-brand-400">5%</span>
+            </div>
+            <div class="w-full h-1 bg-slate-100 dark:bg-white/5 rounded-full overflow-hidden my-2">
+                <div class="task-bar h-full rounded-full bg-gradient-to-r from-brand-500 via-indigo-500 to-violet-500 transition-all duration-300 ease-out" style="width: 5%"></div>
+            </div>
+            <div class="flex items-center justify-between text-[10.5px] text-slate-400 dark:text-slate-500">
+                <span class="task-msg truncate">Queued for indexing...</span>
+                <span class="task-icon material-symbols-rounded text-xs text-brand-500 animate-spin shrink-0">progress_activity</span>
+            </div>
+        `;
+        list.appendChild(card);
+        updateActiveIngestionTrayCount();
+    }
+
+    let isCompleted = false;
+    let sseSource = null;
+
+    try {
+        const streamUrl = `${API_URL}/ingestion/stream/${taskId}`;
+        sseSource = new EventSource(streamUrl);
+
+        sseSource.addEventListener("progress", (e) => {
+            if (!e.data) return;
+            try {
+                const data = JSON.parse(e.data);
+                const currentCard = document.getElementById(cardId);
+                if (!currentCard) return;
+
+                const pctEl = currentCard.querySelector(".task-pct");
+                const barEl = currentCard.querySelector(".task-bar");
+                const msgEl = currentCard.querySelector(".task-msg");
+
+                if (pctEl && data.progress >= 0) pctEl.textContent = `${data.progress}%`;
+                if (barEl && data.progress >= 0) barEl.style.width = `${data.progress}%`;
+                if (msgEl && data.message) msgEl.textContent = data.message;
+            } catch (err) {
+                console.error("Error parsing progress SSE event:", err);
+            }
+        });
+
+        sseSource.addEventListener("complete", (e) => {
+            isCompleted = true;
+            if (sseSource) sseSource.close();
+
+            let data = {};
+            try { if (e.data) data = JSON.parse(e.data); } catch (_) {}
+
+            const currentCard = document.getElementById(cardId);
+            if (currentCard) {
+                const pctEl = currentCard.querySelector(".task-pct");
+                const barEl = currentCard.querySelector(".task-bar");
+                const msgEl = currentCard.querySelector(".task-msg");
+                const iconEl = currentCard.querySelector(".task-icon");
+
+                if (pctEl) {
+                    pctEl.textContent = "100%";
+                    pctEl.className = "task-pct text-[11px] font-mono font-bold text-emerald-500";
+                }
+                if (barEl) {
+                    barEl.style.width = "100%";
+                    barEl.className = "task-bar h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 transition-all duration-300";
+                }
+                if (msgEl) msgEl.textContent = data.message || "Indexing complete";
+                if (iconEl) {
+                    iconEl.textContent = "check_circle";
+                    iconEl.className = "task-icon material-symbols-rounded text-xs text-emerald-500 shrink-0";
+                }
+
+                showToast(`Successfully indexed ${meta.cleanName} (${data.chunks_processed || 0} chunks)`, "success");
+                addFileCard(filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+
+                setTimeout(() => {
+                    currentCard.classList.add("opacity-0", "-translate-y-2");
+                    setTimeout(() => {
+                        currentCard.remove();
+                        updateActiveIngestionTrayCount();
+                    }, 300);
+                }, 800);
+            }
+        });
+
+        sseSource.addEventListener("error", (e) => {
+            if (isCompleted) return;
+            console.warn("SSE connection error for task", taskId, e);
+            if (sseSource) sseSource.close();
+
+            // Seamless fallback to polling
+            pollTaskStatus(taskId, filename);
+        });
+
+    } catch (err) {
+        console.warn("Could not initiate EventSource, falling back to polling:", err);
+        pollTaskStatus(taskId, filename);
+    }
+}
+
 async function pollTaskStatus(taskId, filename) {
     const pollInterval = 2000;
     const maxRetries = 150; // up to 5 minutes
     let retries = 0;
+    const cardId = `ingestion-task-${taskId}`;
 
     const poll = async () => {
         try {
@@ -823,9 +990,19 @@ async function pollTaskStatus(taskId, filename) {
                     if (typeof updateKnowledgeGraphBadge === 'function') {
                         updateKnowledgeGraphBadge(currentConversationId);
                     }
+                    const currentCard = document.getElementById(cardId);
+                    if (currentCard) {
+                        currentCard.remove();
+                        updateActiveIngestionTrayCount();
+                    }
                     return;
                 } else if (task.status === "FAILED") {
                     showToast(`Failed to process ${filename}: ${task.error_message || 'Processing error'}`, "error");
+                    const currentCard = document.getElementById(cardId);
+                    if (currentCard) {
+                        currentCard.remove();
+                        updateActiveIngestionTrayCount();
+                    }
                     return;
                 }
             }
@@ -838,6 +1015,11 @@ async function pollTaskStatus(taskId, filename) {
             setTimeout(poll, pollInterval);
         } else {
             showToast(`Processing timed out for ${filename}`, "error");
+            const currentCard = document.getElementById(cardId);
+            if (currentCard) {
+                currentCard.remove();
+                updateActiveIngestionTrayCount();
+            }
         }
     };
 
@@ -883,7 +1065,7 @@ async function handlePaste() {
             showToast("Content accepted! Processing in background...", "info");
             document.getElementById("paste-area").value = "";
             if (data.data && data.data.task_id) {
-                pollTaskStatus(data.data.task_id, data.data.filename);
+                trackIngestionProgress(data.data.task_id, data.data.filename);
             } else {
                 addFileCard(data.data.filename);
             }
@@ -967,7 +1149,7 @@ async function handleUrlIngest() {
             showToast("Web article accepted! Indexing in background...", "info");
             input.value = "";
             if (data.data && data.data.task_id) {
-                pollTaskStatus(data.data.task_id, data.data.filename);
+                trackIngestionProgress(data.data.task_id, data.data.filename);
             }
         } else {
             throw new Error(data.message || data.detail || "Failed to ingest web article");
@@ -1012,7 +1194,7 @@ async function handleYouTubeIngest() {
             showToast("YouTube video accepted! Indexing transcript in background...", "info");
             input.value = "";
             if (data.data && data.data.task_id) {
-                pollTaskStatus(data.data.task_id, data.data.filename);
+                trackIngestionProgress(data.data.task_id, data.data.filename);
             }
         } else {
             throw new Error(data.message || data.detail || "Failed to ingest YouTube video");
@@ -1057,7 +1239,7 @@ async function handleGitHubIngest() {
             showToast("GitHub repository accepted! Indexing docs in background...", "info");
             input.value = "";
             if (data.data && data.data.task_id) {
-                pollTaskStatus(data.data.task_id, data.data.filename);
+                trackIngestionProgress(data.data.task_id, data.data.filename);
             }
         } else {
             throw new Error(data.message || data.detail || "Failed to ingest GitHub repository");
