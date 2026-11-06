@@ -1318,6 +1318,34 @@ function switchIngestTab(tab) {
     });
 }
 
+function clearIngestInput(inputId) {
+    const el = document.getElementById(inputId);
+    if (el) {
+        el.value = "";
+        el.focus();
+        const clearBtn = el.parentElement ? el.parentElement.querySelector(".clear-btn") : null;
+        if (clearBtn) clearBtn.classList.add("hidden");
+    }
+}
+
+// Bind live clear button toggling on URL inputs
+document.addEventListener("DOMContentLoaded", () => {
+    ['ingest-web-url', 'ingest-youtube-url', 'ingest-github-url'].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('input', () => {
+            const clearBtn = el.parentElement ? el.parentElement.querySelector(".clear-btn") : null;
+            if (clearBtn) {
+                if (el.value.trim().length > 0) {
+                    clearBtn.classList.remove("hidden");
+                } else {
+                    clearBtn.classList.add("hidden");
+                }
+            }
+        });
+    });
+});
+
 async function handleUrlIngest() {
     const input = document.getElementById("ingest-web-url");
     const submitBtn = document.getElementById("ingest-web-submit");
@@ -1332,7 +1360,7 @@ async function handleUrlIngest() {
     try {
         if (submitBtn) {
             submitBtn.disabled = true;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base animate-spin">progress_activity</span><span>Scraping...</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm animate-spin">progress_activity</span><span>Scraping...</span>';
         }
 
         await ensureConversationForIngest("Web Article Research");
@@ -1347,6 +1375,8 @@ async function handleUrlIngest() {
         if (response.ok && data.status === 200) {
             showToast("Web article accepted! Indexing in background...", "info");
             input.value = "";
+            const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+            if (clearBtn) clearBtn.classList.add("hidden");
             if (data.data && data.data.task_id) {
                 trackIngestionProgress(data.data.task_id, data.data.filename);
             }
@@ -1358,7 +1388,7 @@ async function handleUrlIngest() {
     } finally {
         if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base">download_for_offline</span><span>Scrape & Index</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm">download_for_offline</span><span>Scrape & Index</span>';
         }
     }
 }
@@ -1377,7 +1407,7 @@ async function handleYouTubeIngest() {
     try {
         if (submitBtn) {
             submitBtn.disabled = true;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base animate-spin">progress_activity</span><span>Extracting...</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm animate-spin">progress_activity</span><span>Transcribing...</span>';
         }
 
         await ensureConversationForIngest("YouTube Video Research");
@@ -1392,6 +1422,8 @@ async function handleYouTubeIngest() {
         if (response.ok && data.status === 200) {
             showToast("YouTube video accepted! Indexing transcript in background...", "info");
             input.value = "";
+            const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+            if (clearBtn) clearBtn.classList.add("hidden");
             if (data.data && data.data.task_id) {
                 trackIngestionProgress(data.data.task_id, data.data.filename);
             }
@@ -1403,7 +1435,7 @@ async function handleYouTubeIngest() {
     } finally {
         if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base">subtitles</span><span>Transcribe Video</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm">subtitles</span><span>Transcribe & Index</span>';
         }
     }
 }
@@ -1422,7 +1454,7 @@ async function handleGitHubIngest() {
     try {
         if (submitBtn) {
             submitBtn.disabled = true;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base animate-spin">progress_activity</span><span>Ingesting...</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm animate-spin">progress_activity</span><span>Ingesting...</span>';
         }
 
         await ensureConversationForIngest("GitHub Repository Research");
@@ -1437,6 +1469,8 @@ async function handleGitHubIngest() {
         if (response.ok && data.status === 200) {
             showToast("GitHub repository accepted! Indexing docs in background...", "info");
             input.value = "";
+            const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+            if (clearBtn) clearBtn.classList.add("hidden");
             if (data.data && data.data.task_id) {
                 trackIngestionProgress(data.data.task_id, data.data.filename);
             }
@@ -1448,7 +1482,7 @@ async function handleGitHubIngest() {
     } finally {
         if (submitBtn) {
             submitBtn.disabled = false;
-            submitBtn.innerHTML = '<span class="material-symbols-rounded text-base">folder_zip</span><span>Ingest Docs & Tree</span>';
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-sm">folder_zip</span><span>Ingest Docs & Tree</span>';
         }
     }
 }
