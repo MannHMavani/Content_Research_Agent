@@ -1,6 +1,12 @@
 import uvicorn
 import os
 import sys
+import warnings
+
+# Suppress harmless resource_tracker warning triggered by PyTorch/Tokenizers during uvicorn reload
+warnings.filterwarnings("ignore", category=UserWarning, module="multiprocessing.resource_tracker")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -84,25 +90,42 @@ async def serve_storage_file(path: str):
     import re
     
     def normalize(s):
-        return re.sub(r'[^a-zA-Z0-9_]', '', s).lower()
+        return re.sub(r'[^a-zA-Z0-9]', '', s).lower()
         
     base_name = os.path.basename(resolved_path)
     norm_base = normalize(base_name)
     
     try:
+        candidate_match = None
         # Walk through the entire storage directory
         for root, dirs, files in os.walk(safe_storage_dir):
             for f in files:
-                if normalize(f) == norm_base:
-                    matched_path = os.path.join(root, f)
-                    if os.path.isfile(matched_path):
-                        # Ensure safety check on matched file path
-                        if os.path.abspath(matched_path).startswith(safe_storage_dir + os.sep):
-                            return FileResponse(matched_path)
-    except Exception as e:
+                norm_f = normalize(f)
+                matched_path = os.path.join(root, f)
+                if not os.path.isfile(matched_path):
+                    continue
+                if not os.path.abspath(matched_path).startswith(safe_storage_dir + os.sep):
+                    continue
+
+                # Exact normalized match
+                if norm_f == norm_base:
+                    return FileResponse(matched_path)
+
+                # Suffix fallback (e.g. "frame_001.jpg" matching "..._frame_001.jpg")
+                if len(norm_base) >= 8 and norm_f.endswith(norm_base) and candidate_match is None:
+                    candidate_match = matched_path
+
+        if candidate_match:
+            return FileResponse(candidate_match)
+
+    except Exception:
         pass
         
-    raise HTTPException(status_code=404, detail="File not found")
+    raise HTTPException(
+        status_code=404,
+        detail="File not found",
+        headers={"Cache-Control": "public, max-age=60"}
+    )
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():

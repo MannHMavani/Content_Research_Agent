@@ -171,7 +171,7 @@ async def add_triplets(triplets: list, conversation_id: int, chunk_id: int = Non
             session.add(kg)
         await session.commit()
 
-async def search_knowledge_graph(query: str, conversation_id: int, limit: int = 15) -> list:
+async def search_knowledge_graph(query: str, conversation_id: int = None, workspace_id: int = None, limit: int = 15) -> list:
     tokens = re.findall(r'\b\w{3,}\b', query.lower())
     if not tokens:
         return []
@@ -182,12 +182,14 @@ async def search_knowledge_graph(query: str, conversation_id: int, limit: int = 
             conditions.append(KnowledgeGraph.subject.ilike(f"%{token}%"))
             conditions.append(KnowledgeGraph.object_.ilike(f"%{token}%"))
         
-        result = await session.execute(
-            select(KnowledgeGraph)
-            .where(KnowledgeGraph.conversation_id == conversation_id)
-            .where(or_(*conditions))
-            .limit(limit)
-        )
+        stmt = select(KnowledgeGraph).where(or_(*conditions))
+        if conversation_id:
+            stmt = stmt.where(KnowledgeGraph.conversation_id == conversation_id)
+        elif workspace_id:
+            stmt = stmt.join(Conversation, KnowledgeGraph.conversation_id == Conversation.id).where(Conversation.workspace_id == workspace_id)
+        
+        stmt = stmt.limit(limit)
+        result = await session.execute(stmt)
         rows = result.scalars().all()
         return [f"({row.subject} --[{row.predicate}]--> {row.object_})" for row in rows]
 
@@ -270,6 +272,57 @@ async def get_files_for_workspace(workspace_id: int, conversation_id: int = None
 async def get_files_for_conversation(workspace_id: int, conversation_id: int) -> list:
     return await get_files_for_workspace(workspace_id, conversation_id=conversation_id)
 
+async def check_content_duplicate(
+    workspace_id: int, 
+    content_hash: str = None, 
+    canonical_url: str = None, 
+    filename: str = None,
+    conversation_id: int = None
+) -> dict | None:
+    """
+    Checks if a document with the identical SHA-256 content_hash, canonical_url,
+    or filename already exists in this workspace (and optionally in this conversation).
+    Zero database schema alterations: inspects Document.metadata_json JSONB field.
+    """
+    async with AsyncSessionLocal() as session:
+        stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
+        res = await session.execute(stmt)
+        
+        matching_chunks = 0
+        matching_source = None
+        matching_conv_id = None
+
+        for metadata in res.scalars():
+            if not metadata or not isinstance(metadata, dict):
+                continue
+            
+            doc_conv_id = metadata.get("conversation_id")
+            
+            matched = False
+            if content_hash and metadata.get("content_hash") == content_hash:
+                matched = True
+            elif canonical_url and metadata.get("canonical_url") == canonical_url:
+                matched = True
+            elif filename and os.path.basename(metadata.get("source", "")) == filename:
+                if conversation_id is None or doc_conv_id == conversation_id:
+                    matched = True
+
+            if matched:
+                matching_chunks += 1
+                if not matching_source:
+                    matching_source = os.path.basename(metadata.get("source", "")) or filename
+                    matching_conv_id = doc_conv_id
+
+        if matching_chunks > 0:
+            return {
+                "duplicate": True,
+                "filename": matching_source or filename or "document",
+                "chunks_count": matching_chunks,
+                "conversation_id": matching_conv_id
+            }
+
+        return None
+
 
 async def create_document_task(workspace_id: int, filename: str, conversation_id: int = None) -> int:
     async with AsyncSessionLocal() as session:
@@ -319,5 +372,136 @@ async def get_document_task(task_id: int, workspace_id: int = None) -> dict | No
             "created_at": task.created_at,
             "updated_at": task.updated_at
         }
+
+
+async def get_knowledge_graph_data(workspace_id: int, conversation_id: int = None) -> dict:
+    """Fetches nodes, edges, and relationship metadata for visualization (read-only)."""
+    async with AsyncSessionLocal() as session:
+        stmt = (
+            select(
+                KnowledgeGraph.id,
+                KnowledgeGraph.conversation_id,
+                KnowledgeGraph.subject,
+                KnowledgeGraph.predicate,
+                KnowledgeGraph.object_,
+                KnowledgeGraph.chunk_id,
+                Document.metadata_json,
+                Document.content
+            )
+            .join(Conversation, KnowledgeGraph.conversation_id == Conversation.id)
+            .outerjoin(Document, KnowledgeGraph.chunk_id == Document.id)
+            .where(Conversation.workspace_id == workspace_id)
+        )
+        if conversation_id is not None:
+            stmt = stmt.where(KnowledgeGraph.conversation_id == conversation_id)
+
+        result = await session.execute(stmt)
+        rows = result.all()
+
+        nodes_dict = {}
+        edges = []
+        predicates = set()
+
+        for r in rows:
+            kg_id, conv_id, s, p, o, chunk_id, meta, content = r
+            s = (s or "").strip()
+            o = (o or "").strip()
+            p = (p or "").strip()
+            if not s or not o:
+                continue
+
+            source_file = None
+            if meta and isinstance(meta, dict) and "source" in meta:
+                source_file = os.path.basename(meta["source"])
+
+            predicates.add(p)
+
+            # Register subject node
+            if s not in nodes_dict:
+                nodes_dict[s] = {
+                    "id": s,
+                    "label": s,
+                    "in_degree": 0,
+                    "out_degree": 0,
+                    "degree": 0,
+                    "sources": set()
+                }
+            nodes_dict[s]["out_degree"] += 1
+            nodes_dict[s]["degree"] += 1
+            if source_file:
+                nodes_dict[s]["sources"].add(source_file)
+
+            # Register object node
+            if o not in nodes_dict:
+                nodes_dict[o] = {
+                    "id": o,
+                    "label": o,
+                    "in_degree": 0,
+                    "out_degree": 0,
+                    "degree": 0,
+                    "sources": set()
+                }
+            nodes_dict[o]["in_degree"] += 1
+            nodes_dict[o]["degree"] += 1
+            if source_file:
+                nodes_dict[o]["sources"].add(source_file)
+
+            # Register edge
+            snippet = (content[:240] + "...") if content and len(content) > 240 else (content or "")
+            edges.append({
+                "id": f"e_{kg_id}",
+                "from": s,
+                "to": o,
+                "label": p,
+                "predicate": p,
+                "conversation_id": conv_id,
+                "chunk_id": chunk_id,
+                "source_doc": source_file,
+                "snippet": snippet
+            })
+
+        # Calculate node groups and sizes based on connectivity
+        nodes = []
+        for node_id, data in nodes_dict.items():
+            deg = data["degree"]
+            if deg >= 4:
+                group = "core"
+                color = "#6366f1"
+                size = 28
+            elif data["out_degree"] > 0 and data["in_degree"] == 0:
+                group = "source"
+                color = "#3b82f6"
+                size = 20
+            elif data["in_degree"] > 0 and data["out_degree"] == 0:
+                group = "leaf"
+                color = "#10b981"
+                size = 18
+            else:
+                group = "intermediate"
+                color = "#8b5cf6"
+                size = 22
+
+            nodes.append({
+                "id": node_id,
+                "label": node_id,
+                "degree": deg,
+                "in_degree": data["in_degree"],
+                "out_degree": data["out_degree"],
+                "group": group,
+                "color": color,
+                "size": size,
+                "sources": sorted(list(data["sources"]))
+            })
+
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "stats": {
+                "total_nodes": len(nodes),
+                "total_edges": len(edges),
+                "predicates": sorted(list(predicates))
+            }
+        }
+
 
 

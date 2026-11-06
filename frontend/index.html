@@ -15,6 +15,7 @@
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
     <script src="https://cdn.jsdelivr.net/npm/motion@11.11.17/dist/motion.js"></script>
+    <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
 
     <script>
         // Check local storage or OS preference before Tailwind loads
@@ -368,25 +369,168 @@
 
         /* Beautiful SweetAlert theme override */
         div:where(.swal2-container).swal2-backdrop-show {
-            background: rgba(15, 23, 42, 0.3) !important;
-            backdrop-filter: blur(12px);
-            -webkit-backdrop-filter: blur(12px);
+            background: rgba(15, 23, 42, 0.45) !important;
+            backdrop-filter: blur(12px) !important;
+            -webkit-backdrop-filter: blur(12px) !important;
         }
         .dark div:where(.swal2-container).swal2-backdrop-show {
-            background: rgba(7, 10, 19, 0.6) !important;
+            background: rgba(2, 6, 23, 0.75) !important;
         }
         div:where(.swal2-popup) {
             background: #ffffff !important;
-            border: 1px solid rgba(0, 0, 0, 0.08) !important;
-            color: #1f2937 !important;
-            border-radius: 24px !important;
-            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.1) !important;
+            border: 1px solid rgba(226, 232, 240, 0.8) !important;
+            color: #0f172a !important;
+            border-radius: 28px !important;
+            box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.15) !important;
+            padding: 28px 24px !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
         }
         .dark div:where(.swal2-popup) {
-            background: #111827 !important;
+            background: #0f172a !important;
             border: 1px solid rgba(255, 255, 255, 0.08) !important;
-            color: #f3f4f6 !important;
+            color: #f8fafc !important;
+            box-shadow: 0 25px 60px -15px rgba(0, 0, 0, 0.6) !important;
+        }
+        div:where(.swal2-title) {
+            color: #0f172a !important;
+            font-family: 'Outfit', sans-serif !important;
+            font-size: 1.25rem !important;
+            font-weight: 700 !important;
+            padding: 8px 0 4px !important;
+        }
+        .dark div:where(.swal2-title) {
+            color: #f8fafc !important;
+        }
+        div:where(.swal2-html-container) {
+            color: #64748b !important;
+            font-size: 0.875rem !important;
+            line-height: 1.5 !important;
+            margin: 8px 0 16px !important;
+        }
+        .dark div:where(.swal2-html-container) {
+            color: #94a3b8 !important;
+        }
+        /* Sleek Modern Icon Resizing */
+        div:where(.swal2-icon) {
+            width: 56px !important;
+            height: 56px !important;
+            margin: 4px auto 14px !important;
+            border-width: 2px !important;
+            transform: scale(0.9);
+        }
+        div:where(.swal2-icon).swal2-warning {
+            border-color: rgba(245, 158, 11, 0.3) !important;
+            color: #f59e0b !important;
+            background: rgba(245, 158, 11, 0.08) !important;
+        }
+        div:where(.swal2-icon).swal2-error {
+            border-color: rgba(244, 63, 94, 0.3) !important;
+            color: #f43f5e !important;
+            background: rgba(244, 63, 94, 0.08) !important;
+        }
+        div:where(.swal2-icon).swal2-success {
+            border-color: rgba(16, 185, 129, 0.3) !important;
+            color: #10b981 !important;
+            background: rgba(16, 185, 129, 0.08) !important;
+        }
+        /* Buttons container and buttons */
+        div:where(.swal2-actions) {
+            gap: 10px !important;
+            margin-top: 20px !important;
+        }
+        .swal2-styled.swal2-confirm {
+            border-radius: 14px !important;
+            padding: 10px 22px !important;
+            font-size: 0.8125rem !important;
+            font-weight: 700 !important;
+            letter-spacing: 0.01em !important;
+            box-shadow: 0 4px 14px rgba(225, 29, 72, 0.25) !important;
+            transition: all 0.2s ease !important;
+        }
+        .swal2-styled.swal2-confirm:hover {
+            transform: translateY(-1px) !important;
+            filter: brightness(1.05) !important;
+        }
+        .swal2-styled.swal2-cancel {
+            border-radius: 14px !important;
+            padding: 10px 20px !important;
+            font-size: 0.8125rem !important;
+            font-weight: 600 !important;
+            background-color: #f1f5f9 !important;
+            color: #475569 !important;
+            border: 1px solid rgba(0, 0, 0, 0.05) !important;
+            transition: all 0.2s ease !important;
+        }
+        .swal2-styled.swal2-cancel:hover {
+            background-color: #e2e8f0 !important;
+            color: #1e293b !important;
+            transform: translateY(-1px) !important;
+        }
+        .dark .swal2-styled.swal2-cancel {
+            background-color: #1e293b !important;
+            color: #cbd5e1 !important;
+            border: 1px solid rgba(255, 255, 255, 0.06) !important;
+        }
+        .dark .swal2-styled.swal2-cancel:hover {
+            background-color: #334155 !important;
+            color: #f8fafc !important;
+        }
+        .swal2-input {
+            border-radius: 14px !important;
+            font-size: 0.875rem !important;
+            border: 1px solid #cbd5e1 !important;
+            background: #f8fafc !important;
+            color: #0f172a !important;
             box-shadow: none !important;
+            padding: 10px 14px !important;
+        }
+        .dark .swal2-input {
+            border-color: rgba(255, 255, 255, 0.1) !important;
+            background: #1e293b !important;
+            color: #f8fafc !important;
+        }
+        .dark .swal2-input:focus {
+            border-color: #8b5cf6 !important;
+            box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.2) !important;
+        }
+
+        /* ============================================================ */
+        /* APPLE MINIMALIST INGESTION PIPELINE & REAL-TIME STREAMING    */
+        /* ============================================================ */
+        @keyframes apple-shimmer {
+            0% { background-position: 200% 0; }
+            100% { background-position: -200% 0; }
+        }
+
+        .apple-progress-bar {
+            height: 100%;
+            border-radius: 9999px;
+            background: linear-gradient(90deg, #6366f1 0%, #8b5cf6 30%, #38bdf8 65%, #6366f1 100%);
+            background-size: 200% 100%;
+            animation: apple-shimmer 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+            box-shadow: 0 0 12px rgba(99, 102, 241, 0.35);
+            transition: width 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .apple-progress-bar-success {
+            background: linear-gradient(90deg, #10b981 0%, #14b8a6 50%, #059669 100%);
+            box-shadow: 0 0 12px rgba(16, 185, 129, 0.35);
+            animation: none;
+            transition: width 0.3s ease-out;
+        }
+
+        .apple-card-spring {
+            transition: transform 0.45s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.45s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.3s ease, background-color 0.3s ease;
+        }
+
+        @keyframes apple-title-in {
+            0% { opacity: 0; transform: translateY(-4px) scale(0.97); }
+            100% { opacity: 1; transform: translateY(0) scale(1); }
+        }
+
+        .conv-title-morph {
+            animation: apple-title-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+            color: #6366f1 !important;
         }
     </style>
 </head>
@@ -671,22 +815,185 @@
                 </div>
             </div>
 
-            <!-- Data Sources -->
+            <!-- Data Sources & Multi-Channel Ingestion -->
             <div class="space-y-3">
                 <div class="flex items-center justify-between px-1">
-                    <h2 class="text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest">Data Sources</h2>
-                    <span class="text-[9px] bg-brand-500/10 text-brand-600 dark:text-brand-300 font-bold px-2 py-0.5 rounded-full border border-brand-500/20">Vectorless</span>
+                    <h2 class="text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest">Data Ingestion</h2>
+                    <span class="text-[9px] bg-brand-500/10 text-brand-600 dark:text-brand-300 font-bold px-2 py-0.5 rounded-full border border-brand-500/20">Multi-Channel</span>
                 </div>
-                
-                <label id="drop-zone" for="file-upload" 
-                     class="group block border border-dashed border-slate-300 dark:border-white/10 hover:border-brand-500/50 rounded-2xl p-5 text-center transition-all duration-300 cursor-pointer bg-slate-100/50 dark:bg-white/[0.02] hover:bg-brand-500/[0.04]">
-                    <input type="file" id="file-upload" class="sr-only">
-                    <div class="w-12 h-12 rounded-xl bg-slate-200/50 dark:bg-white/[0.03] group-hover:bg-brand-500/10 flex items-center justify-center mx-auto mb-3 transition-colors">
-                        <span class="material-symbols-rounded text-2xl text-slate-500 dark:text-slate-400 group-hover:text-brand-500 transition-colors">cloud_upload</span>
+
+                <!-- Channel Selector Tabs -->
+                <div class="grid grid-cols-4 gap-1 p-1 bg-slate-200/50 dark:bg-white/[0.04] border border-slate-200/60 dark:border-white/5 rounded-2xl text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    <button id="ingest-tab-btn-file" onclick="switchIngestTab('file')" class="py-1.5 px-1 rounded-xl bg-white dark:bg-white/10 text-indigo-600 dark:text-white shadow-[0_2px_8px_rgba(0,0,0,0.06)] dark:shadow-[0_2px_10px_rgba(0,0,0,0.4)] flex flex-col items-center gap-0.5 transition-all font-semibold">
+                        <span class="material-symbols-rounded text-base">upload_file</span>
+                        <span class="text-[9px]">File</span>
+                    </button>
+                    <button id="ingest-tab-btn-web" onclick="switchIngestTab('web')" class="py-1.5 px-1 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/40 dark:hover:bg-white/5 flex flex-col items-center gap-0.5 transition-all">
+                        <span class="material-symbols-rounded text-base">public</span>
+                        <span class="text-[9px]">Web</span>
+                    </button>
+                    <button id="ingest-tab-btn-youtube" onclick="switchIngestTab('youtube')" class="py-1.5 px-1 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/40 dark:hover:bg-white/5 flex flex-col items-center gap-0.5 transition-all">
+                        <span class="material-symbols-rounded text-base">smart_display</span>
+                        <span class="text-[9px]">YouTube</span>
+                    </button>
+                    <button id="ingest-tab-btn-github" onclick="switchIngestTab('github')" class="py-1.5 px-1 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/40 dark:hover:bg-white/5 flex flex-col items-center gap-0.5 transition-all">
+                        <span class="material-symbols-rounded text-base">terminal</span>
+                        <span class="text-[9px]">GitHub</span>
+                    </button>
+                </div>
+
+                <!-- Channel 1: File Upload Panel -->
+                <div id="ingest-panel-file" class="block">
+                    <label id="drop-zone" for="file-upload" 
+                         class="group block border border-dashed border-slate-300/80 dark:border-white/10 hover:border-indigo-400/60 dark:hover:border-indigo-400/40 rounded-2xl p-4 text-center transition-all duration-300 cursor-pointer bg-white/60 dark:bg-white/[0.02] hover:bg-indigo-50/30 dark:hover:bg-indigo-500/[0.03] shadow-xs">
+                        <input type="file" id="file-upload" class="sr-only">
+                        <div class="w-10 h-10 rounded-2xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/80 dark:border-indigo-500/20 group-hover:scale-105 group-hover:bg-indigo-100/80 dark:group-hover:bg-indigo-500/20 flex items-center justify-center mx-auto mb-2 transition-all">
+                            <span class="material-symbols-rounded text-xl text-indigo-600 dark:text-indigo-400">cloud_upload</span>
+                        </div>
+                        <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-white transition-colors">Upload Document & Media</p>
+                        <div class="flex items-center justify-center gap-1 mt-2 flex-wrap">
+                            <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400 font-medium">PDF</span>
+                            <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400 font-medium">DOCX</span>
+                            <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400 font-medium">CSV</span>
+                            <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400 font-medium">IMAGE</span>
+                            <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400 font-medium">AUDIO</span>
+                        </div>
+                    </label>
+                </div>
+
+                <!-- Channel 2: Web URL Scraper Panel -->
+                <div id="ingest-panel-web" class="hidden space-y-2">
+                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3 space-y-2.5 shadow-xs">
+                        <div class="flex items-center justify-between">
+                            <div class="flex items-center gap-2">
+                                <div class="w-6 h-6 rounded-lg bg-sky-50 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-500/20 flex items-center justify-center">
+                                    <span class="material-symbols-rounded text-sky-500 text-sm">public</span>
+                                </div>
+                                <span class="text-xs font-semibold text-slate-800 dark:text-slate-100">Web Article Scraper</span>
+                            </div>
+                            <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-sky-50 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-500/20 text-sky-700 dark:text-sky-300 font-medium">Full Text</span>
+                        </div>
+                        <div class="relative flex items-center">
+                            <span class="material-symbols-rounded absolute left-2.5 text-sky-500/80 dark:text-sky-400 text-sm pointer-events-none">link</span>
+                            <input id="ingest-web-url" type="url" placeholder="https://example.com/article" 
+                                onkeydown="if(event.key==='Enter') handleUrlIngest()"
+                                class="w-full pl-8 pr-[78px] py-2 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-500/50 focus:ring-2 focus:ring-sky-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
+                            <div class="absolute right-1.5 flex items-center gap-1">
+                                <button type="button" onclick="clearIngestInput('ingest-web-url')" class="clear-btn p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
+                                    <span class="material-symbols-rounded text-xs">close</span>
+                                </button>
+                                <button id="ingest-web-submit" onclick="handleUrlIngest()" 
+                                    class="py-1 px-2.5 rounded-lg bg-gradient-to-r from-sky-500 to-teal-500 hover:from-sky-600 hover:to-teal-600 text-white font-medium text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 active:scale-95" title="Scrape & Index (Enter)">
+                                    <span>Scrape</span>
+                                    <span class="material-symbols-rounded text-xs">arrow_forward</span>
+                                </button>
+                            </div>
+                        </div>
+                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9px] text-slate-400 dark:text-slate-500 px-0.5">
+                            <span class="flex items-center gap-1">
+                                <span class="material-symbols-rounded text-[11px] text-sky-500">article</span> Readability Clean
+                            </span>
+                            <span class="flex items-center gap-1">
+                                <span class="material-symbols-rounded text-[11px] text-teal-500">table_chart</span> Markdown Tables
+                            </span>
+                        </div>
                     </div>
-                    <p class="text-xs font-semibold text-slate-700 dark:text-slate-200 group-hover:text-brand-600 dark:group-hover:text-white transition-colors">Upload Document & Media</p>
-                    <p class="text-[10px] text-slate-400 dark:text-slate-500 mt-1">Supports Docs, CSV, Slides, Images, Audio, Video</p>
-                </label>
+                </div>
+
+                <!-- Channel 3: YouTube Ingestor Panel -->
+                <div id="ingest-panel-youtube" class="hidden space-y-2">
+                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3 space-y-2.5 shadow-xs">
+                        <div class="flex items-center justify-between">
+                            <div class="flex items-center gap-2">
+                                <div class="w-6 h-6 rounded-lg bg-rose-50 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20 flex items-center justify-center">
+                                    <span class="material-symbols-rounded text-rose-500 text-sm">smart_display</span>
+                                </div>
+                                <span class="text-xs font-semibold text-slate-800 dark:text-slate-100">YouTube Transcriber</span>
+                            </div>
+                            <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-rose-50 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20 text-rose-700 dark:text-rose-300 font-medium">Whisper AI</span>
+                        </div>
+                        <div class="relative flex items-center">
+                            <span class="material-symbols-rounded absolute left-2.5 text-rose-500/80 dark:text-rose-400 text-sm pointer-events-none">play_circle</span>
+                            <input id="ingest-youtube-url" type="url" placeholder="https://youtube.com/watch?v=..." 
+                                onkeydown="if(event.key==='Enter') handleYouTubeIngest()"
+                                class="w-full pl-8 pr-[78px] py-2 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-rose-500/50 focus:ring-2 focus:ring-rose-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
+                            <div class="absolute right-1.5 flex items-center gap-1">
+                                <button type="button" onclick="clearIngestInput('ingest-youtube-url')" class="clear-btn p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
+                                    <span class="material-symbols-rounded text-xs">close</span>
+                                </button>
+                                <button id="ingest-youtube-submit" onclick="handleYouTubeIngest()" 
+                                    class="py-1 px-2.5 rounded-lg bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-600 hover:to-rose-700 text-white font-medium text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 active:scale-95" title="Transcribe Video (Enter)">
+                                    <span>Fetch</span>
+                                    <span class="material-symbols-rounded text-xs">arrow_forward</span>
+                                </button>
+                            </div>
+                        </div>
+                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9px] text-slate-400 dark:text-slate-500 px-0.5">
+                            <span class="flex items-center gap-1">
+                                <span class="material-symbols-rounded text-[11px] text-rose-500">subtitles</span> Captions & Audio
+                            </span>
+                            <span class="flex items-center gap-1">
+                                <span class="material-symbols-rounded text-[11px] text-emerald-500">schedule</span> Timestamped Chunks
+                            </span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Channel 4: GitHub Ingestor Panel -->
+                <div id="ingest-panel-github" class="hidden space-y-2">
+                    <div class="relative rounded-2xl border border-slate-200/90 dark:border-white/10 bg-white/70 dark:bg-white/[0.03] backdrop-blur-md p-3 space-y-2.5 shadow-xs">
+                        <div class="flex items-center justify-between">
+                            <div class="flex items-center gap-2">
+                                <div class="w-6 h-6 rounded-lg bg-purple-50 dark:bg-purple-500/10 border border-purple-200/80 dark:border-purple-500/20 flex items-center justify-center">
+                                    <span class="material-symbols-rounded text-purple-500 text-sm">terminal</span>
+                                </div>
+                                <span class="text-xs font-semibold text-slate-800 dark:text-slate-100">GitHub Documentation</span>
+                            </div>
+                            <span class="text-[8.5px] font-mono px-1.5 py-0.5 rounded-md bg-purple-50 dark:bg-purple-500/10 border border-purple-200/80 dark:border-purple-500/20 text-purple-700 dark:text-purple-300 font-medium">Tree & Docs</span>
+                        </div>
+                        <div class="relative flex items-center">
+                            <span class="material-symbols-rounded absolute left-2.5 text-purple-500/80 dark:text-purple-400 text-sm pointer-events-none">code</span>
+                            <input id="ingest-github-url" type="url" placeholder="https://github.com/owner/repo" 
+                                onkeydown="if(event.key==='Enter') handleGitHubIngest()"
+                                class="w-full pl-8 pr-[78px] py-2 text-xs bg-slate-50 dark:bg-slate-900/80 border border-slate-200/90 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-100 focus:outline-none focus:border-purple-500/50 focus:ring-2 focus:ring-purple-500/10 placeholder-slate-400 dark:placeholder-slate-500 transition-all font-sans" />
+                            <div class="absolute right-1.5 flex items-center gap-1">
+                                <button type="button" onclick="clearIngestInput('ingest-github-url')" class="clear-btn p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-md transition-all hidden" title="Clear">
+                                    <span class="material-symbols-rounded text-xs">close</span>
+                                </button>
+                                <button id="ingest-github-submit" onclick="handleGitHubIngest()" 
+                                    class="py-1 px-2.5 rounded-lg bg-gradient-to-r from-purple-500 to-indigo-600 hover:from-purple-600 hover:to-indigo-700 text-white font-medium text-[11px] shadow-xs hover:shadow transition-all flex items-center gap-1 active:scale-95" title="Ingest Repo (Enter)">
+                                    <span>Ingest</span>
+                                    <span class="material-symbols-rounded text-xs">arrow_forward</span>
+                                </button>
+                            </div>
+                        </div>
+                        <div class="flex items-center justify-between pt-1 border-t border-slate-100 dark:border-white/5 text-[9px] text-slate-400 dark:text-slate-500 px-0.5">
+                            <span class="flex items-center gap-1">
+                                <span class="material-symbols-rounded text-[11px] text-purple-500">menu_book</span> README & Specs
+                            </span>
+                            <span class="flex items-center gap-1">
+                                <span class="material-symbols-rounded text-[11px] text-indigo-500">account_tree</span> Architecture Tree
+                            </span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Live Ingestions Tray -->
+                <div id="active-ingestions-tray" class="space-y-2 mb-3.5 hidden transition-all duration-300">
+                    <div class="flex items-center justify-between px-1.5 mb-1.5">
+                        <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                            <span class="relative flex h-2 w-2">
+                                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>
+                                <span class="relative inline-flex rounded-full h-2 w-2 bg-indigo-500"></span>
+                            </span>
+                            Live Pipeline
+                        </span>
+                        <span id="active-ingestions-count" class="text-[10px] font-mono text-indigo-600 dark:text-indigo-400 font-semibold px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/60 dark:border-indigo-500/20">1 Active</span>
+                    </div>
+                    <div id="active-ingestions-list" class="space-y-2.5">
+                        <!-- Dynamic Progress Cards -->
+                    </div>
+                </div>
 
                 <div class="space-y-2">
                     <h3 class="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider mt-4 px-1 hidden" id="file-list-title">
@@ -744,7 +1051,14 @@
                 <span class="text-xs bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 px-2.5 py-1 rounded-full border border-slate-300/30 dark:border-white/5 font-semibold font-display">Workspace</span>
             </div>
             
-            <div class="flex items-center gap-4">
+            <div class="flex items-center gap-3">
+                <!-- Knowledge Graph Trigger Button -->
+                <button id="kg-open-btn" onclick="openKnowledgeGraphModal()" class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-brand-500/10 hover:bg-brand-500/20 text-brand-600 dark:text-brand-400 border border-brand-500/20 text-xs font-semibold font-display transition-all shadow-sm group" title="Interactive Knowledge Graph">
+                    <span class="material-symbols-rounded text-base group-hover:rotate-12 transition-transform">hub</span>
+                    <span class="hidden sm:inline">Knowledge Graph</span>
+                    <span id="kg-header-badge" class="hidden px-1.5 py-0.2 rounded-full bg-brand-500/20 text-[10px] font-mono">0</span>
+                </button>
+
                 <!-- User Profile & Logout -->
                 <div id="user-profile" class="hidden flex items-center gap-2">
                     <span id="user-name" class="text-xs font-semibold text-slate-700 dark:text-slate-300"></span>
@@ -825,20 +1139,23 @@
             <div class="max-w-5xl mx-auto space-y-4">
                 
                 <!-- Quick Mode Toggle Tabs -->
-                <div class="flex items-center justify-center gap-2 overflow-x-auto py-1.5 no-scrollbar bg-slate-200/70 dark:bg-slate-900/60 border border-slate-300/30 dark:border-white/5 rounded-full px-2 max-w-xl mx-auto backdrop-blur-md transition-colors duration-300">
-                    <button onclick="setMode('chat')" class="mode-btn active group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 bg-brand-600 text-white shadow-md" data-mode="chat">
+                <div class="flex items-center justify-center gap-1.5 overflow-x-auto py-1.5 no-scrollbar bg-slate-200/70 dark:bg-slate-900/60 border border-slate-300/30 dark:border-white/5 rounded-full px-2 max-w-2xl mx-auto backdrop-blur-md transition-colors duration-300">
+                    <button onclick="setMode('chat')" class="mode-btn active group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 bg-brand-600 text-white shadow-md" data-mode="chat">
                         <span class="material-symbols-rounded text-sm">auto_awesome</span> Auto
                     </button>
-                    <button onclick="setMode('summarize')" class="mode-btn group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="summarize">
+                    <button onclick="setMode('deep_research')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="deep_research">
+                        <span class="material-symbols-rounded text-sm text-indigo-500 dark:text-indigo-400">troubleshoot</span> Deep Research
+                    </button>
+                    <button onclick="setMode('summarize')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="summarize">
                         <span class="material-symbols-rounded text-sm">short_text</span> Summarize
                     </button>
-                    <button onclick="setMode('compare')" class="mode-btn group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="compare">
+                    <button onclick="setMode('compare')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="compare">
                         <span class="material-symbols-rounded text-sm">balance</span> Compare
                     </button>
-                    <button onclick="setMode('extract')" class="mode-btn group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="extract">
+                    <button onclick="setMode('extract')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="extract">
                         <span class="material-symbols-rounded text-sm">pivot_table_chart</span> Extract
                     </button>
-                    <button onclick="setMode('insight')" class="mode-btn group flex items-center gap-1.5 px-4 py-2 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="insight">
+                    <button onclick="setMode('insight')" class="mode-btn group flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all duration-300 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white" data-mode="insight">
                         <span class="material-symbols-rounded text-sm">emoji_objects</span> Insights
                     </button>
                 </div>
@@ -917,6 +1234,128 @@
             </button>
             <img id="image-modal-img" src="" alt="Keyframe image" class="max-h-[82vh] max-w-full rounded-2xl shadow-2xl border border-white/10 object-contain bg-slate-900">
             <p id="image-modal-caption" class="text-slate-200 text-xs font-semibold mt-3 text-center px-4 py-1.5 rounded-full bg-white/10 backdrop-blur-md border border-white/10 shadow-sm"></p>
+        </div>
+    </div>
+
+    <!-- Interactive Knowledge Graph Modal -->
+    <div id="kg-modal" class="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md hidden flex flex-col items-center justify-center p-2 sm:p-5 transition-all duration-300 opacity-0">
+        <div class="relative w-full h-full max-w-[94vw] max-h-[94vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 rounded-3xl shadow-2xl overflow-hidden flex flex-col">
+            
+            <!-- Modal Header / Controls -->
+            <div class="h-16 border-b border-slate-200/80 dark:border-white/10 px-4 sm:px-6 flex items-center justify-between gap-3 bg-slate-50/80 dark:bg-slate-900/90 backdrop-blur-md shrink-0">
+                <div class="flex items-center gap-3">
+                    <div class="w-9 h-9 rounded-xl bg-brand-500/10 text-brand-600 dark:text-brand-400 flex items-center justify-center border border-brand-500/20 shrink-0">
+                        <span class="material-symbols-rounded text-xl">hub</span>
+                    </div>
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h2 class="text-sm font-bold text-slate-800 dark:text-slate-100 font-display">Knowledge Graph Explorer</h2>
+                            <span id="kg-stats-pill" class="text-[11px] font-mono font-medium px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-600 dark:text-brand-300 border border-brand-500/20">0 Nodes</span>
+                        </div>
+                        <p class="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400">Interactive topology of entities, relationships, and document citations</p>
+                    </div>
+                </div>
+
+                <!-- Controls & Filters Toolbar -->
+                <div class="flex items-center gap-2 sm:gap-3 flex-wrap justify-end">
+                    <!-- Scope Switcher -->
+                    <div class="flex items-center bg-slate-200/70 dark:bg-slate-800 p-0.5 rounded-xl border border-slate-300/40 dark:border-white/5 text-xs">
+                        <button id="kg-scope-chat" onclick="switchKnowledgeGraphScope('chat')" class="px-2.5 py-1 rounded-lg font-semibold text-brand-600 dark:text-white bg-white dark:bg-slate-700 shadow-sm transition-all text-xs">Chat</button>
+                        <button id="kg-scope-workspace" onclick="switchKnowledgeGraphScope('workspace')" class="px-2.5 py-1 rounded-lg font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all text-xs">Workspace</button>
+                    </div>
+
+                    <!-- Search Input -->
+                    <div class="relative w-36 sm:w-52">
+                        <span class="material-symbols-rounded absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm">search</span>
+                        <input id="kg-search-input" oninput="filterGraphBySearch(this.value)" type="text" placeholder="Find entity..." class="w-full pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-200 focus:outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500" />
+                    </div>
+
+                    <!-- Predicate Filter Dropdown -->
+                    <select id="kg-predicate-filter" onchange="filterGraphByPredicate(this.value)" class="hidden md:block text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-white/10 rounded-xl px-2.5 py-1.5 text-slate-700 dark:text-slate-300 focus:outline-none focus:border-brand-500 max-w-[140px] truncate">
+                        <option value="ALL">All Relationships</option>
+                    </select>
+
+                    <!-- Physics Stabilization Toggle -->
+                    <button id="kg-physics-btn" onclick="toggleGraphPhysics()" class="p-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-brand-600 dark:hover:text-brand-400 transition-all shadow-sm" title="Toggle Layout Physics (Freeze / Unfreeze)">
+                        <span id="kg-physics-icon" class="material-symbols-rounded text-lg">pause</span>
+                    </button>
+
+                    <!-- Reset Camera Zoom -->
+                    <button onclick="resetGraphCamera()" class="p-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-brand-600 dark:hover:text-brand-400 transition-all shadow-sm" title="Fit Graph to View">
+                        <span class="material-symbols-rounded text-lg">fit_screen</span>
+                    </button>
+
+                    <!-- Close Modal Button -->
+                    <button onclick="closeKnowledgeGraphModal()" class="w-8 h-8 rounded-xl bg-slate-200/60 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 flex items-center justify-center transition-all ml-1">
+                        <span class="material-symbols-rounded text-lg">close</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Graph Canvas Area + Inspector Drawer -->
+            <div class="relative flex-1 w-full h-full overflow-hidden bg-slate-100/50 dark:bg-slate-950">
+                <!-- Vis Network Container -->
+                <div id="kg-network-canvas" class="w-full h-full"></div>
+
+                <!-- Empty State Message -->
+                <div id="kg-empty-state" class="hidden absolute inset-0 flex flex-col items-center justify-center text-center p-6 pointer-events-none">
+                    <div class="w-16 h-16 rounded-3xl bg-brand-500/10 text-brand-500 flex items-center justify-center mb-4">
+                        <span class="material-symbols-rounded text-3xl">hub</span>
+                    </div>
+                    <h3 class="text-base font-bold text-slate-800 dark:text-slate-200 mb-1">No Knowledge Graph Data Found</h3>
+                    <p class="text-xs text-slate-500 dark:text-slate-400 max-w-sm">No entity triplets extracted for this view yet. Ingest documents with the agent or switch scope to "Workspace".</p>
+                </div>
+
+                <!-- Loading Spinner -->
+                <div id="kg-loading-spinner" class="hidden absolute inset-0 bg-white/70 dark:bg-slate-950/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3 z-20">
+                    <div class="w-8 h-8 border-3 border-brand-500/20 border-t-brand-500 rounded-full animate-spin"></div>
+                    <span class="text-xs font-semibold text-slate-600 dark:text-slate-300">Loading Knowledge Graph...</span>
+                </div>
+
+                <!-- Floating Legend -->
+                <div class="hidden sm:flex absolute bottom-4 left-4 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200/80 dark:border-white/10 rounded-2xl px-4 py-2.5 shadow-lg items-center gap-4 text-[11px] text-slate-600 dark:text-slate-300 z-10 pointer-events-auto">
+                    <div class="flex items-center gap-1.5">
+                        <span class="w-3 h-3 rounded-full bg-[#6366f1] inline-block"></span>
+                        <span class="font-medium">Core Hub (≥4)</span>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                        <span class="w-3 h-3 rounded-full bg-[#8b5cf6] inline-block"></span>
+                        <span class="font-medium">Intermediate</span>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                        <span class="w-3 h-3 rounded-full bg-[#3b82f6] inline-block"></span>
+                        <span class="font-medium">Source Node</span>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                        <span class="w-3 h-3 rounded-full bg-[#10b981] inline-block"></span>
+                        <span class="font-medium">Leaf Target</span>
+                    </div>
+                </div>
+
+                <!-- Slide-over Node Inspector Drawer -->
+                <div id="kg-inspector-drawer" class="absolute top-0 right-0 h-full w-80 sm:w-96 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border-l border-slate-200 dark:border-white/10 shadow-2xl transform translate-x-full transition-transform duration-300 z-20 flex flex-col">
+                    <div class="h-14 border-b border-slate-200 dark:border-white/10 px-5 flex items-center justify-between shrink-0">
+                        <div class="flex items-center gap-2">
+                            <span class="material-symbols-rounded text-brand-500 text-lg">info</span>
+                            <span class="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">Entity Details</span>
+                        </div>
+                        <button onclick="closeKgInspector()" class="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
+                            <span class="material-symbols-rounded text-lg">close</span>
+                        </button>
+                    </div>
+
+                    <div id="kg-inspector-content" class="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+                        <!-- Populated dynamically via JS -->
+                    </div>
+
+                    <div class="p-4 border-t border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-900/50 shrink-0">
+                        <button id="kg-ask-ai-btn" onclick="askAgentAboutKgEntity()" class="w-full py-2.5 px-3 rounded-xl bg-brand-600 hover:bg-brand-500 text-white font-semibold text-xs transition-all shadow-md shadow-brand-500/20 flex items-center justify-center gap-2">
+                            <span class="material-symbols-rounded text-base">auto_fix_high</span>
+                            <span>Ask Agent about Entity</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
         </div>
     </div>
 

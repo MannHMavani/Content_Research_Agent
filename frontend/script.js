@@ -98,6 +98,8 @@ function connectWebSocket() {
         console.error("WebSocket error:", error);
     };
 
+    let activeStreamStepperSteps = [];
+
     chatSocket.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
@@ -108,14 +110,23 @@ function connectWebSocket() {
                 }
                 activeStreamMessageId = "stream-" + Date.now();
                 activeStreamText = "";
+                activeStreamStepperSteps = [];
                 appendBotStreamMessage(activeStreamMessageId);
+            } else if (data.type === "research_step") {
+                handleResearchStep(data);
+            } else if (data.type === "title_updated") {
+                if (data.conversation_id && data.title) {
+                    updateConversationTitleInUI(data.conversation_id, data.title);
+                }
             } else if (data.type === "chunk") {
                 activeStreamText += data.text;
                 updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
             } else if (data.type === "end") {
+                finalizeResearchStepper(activeStreamMessageId);
                 updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
                 activeStreamMessageId = null;
                 activeStreamText = "";
+                activeStreamStepperSteps = [];
             } else if (data.type === "error") {
                 if (activeLoadingId) {
                     removeLoading(activeLoadingId);
@@ -124,6 +135,7 @@ function connectWebSocket() {
                 if (activeStreamMessageId) {
                     updateBotStreamMessage(activeStreamMessageId, "**Error:** " + data.message, true);
                     activeStreamMessageId = null;
+                    activeStreamStepperSteps = [];
                 } else {
                     appendMessage("bot", "**Error:** " + data.message);
                 }
@@ -186,10 +198,12 @@ async function loadConversations() {
         if (data.data && data.data.length > 0) {
             data.data.forEach(conv => {
                 const wrapper = document.createElement("div");
+                wrapper.id = `conversation-${conv.id}`;
+                wrapper.dataset.convId = conv.id;
                 wrapper.className = `group flex items-center justify-between p-2 rounded-lg transition-all duration-200 cursor-pointer ${currentConversationId === conv.id ? 'bg-brand-50 border border-brand-200 dark:bg-brand-900/20 dark:border-brand-500/30 shadow-sm' : 'hover:bg-gray-50 dark:hover:bg-white/5 border border-transparent'}`;
 
                 const btn = document.createElement("button");
-                btn.className = `flex-1 text-left text-xs font-bold tracking-wider truncate mr-2 ${currentConversationId === conv.id ? 'text-brand-600 dark:text-brand-400' : 'text-gray-500 dark:text-gray-400 group-hover:text-gray-800 dark:group-hover:text-gray-200'}`;
+                btn.className = `conv-title-btn flex-1 text-left text-xs font-bold tracking-wider truncate mr-2 ${currentConversationId === conv.id ? 'text-brand-600 dark:text-brand-400' : 'text-gray-500 dark:text-gray-400 group-hover:text-gray-800 dark:group-hover:text-gray-200'}`;
                 btn.textContent = conv.title;
                 btn.onclick = () => switchConversation(conv.id);
 
@@ -224,25 +238,45 @@ async function loadConversations() {
     }
 }
 
+function updateConversationTitleInUI(conversationId, newTitle) {
+    if (!conversationId || !newTitle) return;
+    const wrapper = document.getElementById(`conversation-${conversationId}`) || 
+                    document.querySelector(`[data-conv-id="${conversationId}"]`);
+    if (wrapper) {
+        const titleBtn = wrapper.querySelector(".conv-title-btn") || wrapper.querySelector("button");
+        if (titleBtn) {
+            titleBtn.classList.remove("conv-title-morph");
+            void titleBtn.offsetWidth; // Force reflow for re-triggering animation
+            titleBtn.textContent = newTitle;
+            titleBtn.classList.add("conv-title-morph");
+            setTimeout(() => titleBtn.classList.remove("conv-title-morph"), 800);
+        }
+    }
+}
+
 async function renameConversation(id, currentTitle) {
+    const isDark = document.documentElement.classList.contains('dark');
     const { value: newTitle } = await Swal.fire({
-        title: 'Rename Chat',
+        title: 'Rename Research Chat',
         input: 'text',
         inputValue: currentTitle,
+        inputPlaceholder: 'Enter chat title...',
         showCancelButton: true,
         confirmButtonText: 'Save',
         confirmButtonColor: '#8b5cf6',
+        cancelButtonColor: isDark ? '#1e293b' : '#f1f5f9',
+        reverseButtons: true,
         inputValidator: (value) => {
-            if (!value) return 'You need to write something!';
+            if (!value || !value.trim()) return 'Title cannot be empty!';
         }
     });
 
-    if (newTitle && newTitle !== currentTitle) {
+    if (newTitle && newTitle.trim() !== currentTitle) {
         try {
             await fetch(`${API_URL}/tools/conversations/${id}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ title: newTitle })
+                body: JSON.stringify({ title: newTitle.trim() })
             });
             showToast("Chat renamed", "success");
             await loadConversationsWithoutSwitching();
@@ -253,14 +287,22 @@ async function renameConversation(id, currentTitle) {
 }
 
 async function deleteConversation(id) {
+    const isDark = document.documentElement.classList.contains('dark');
     const result = await Swal.fire({
-        title: 'Are you sure?',
-        text: "This will permanently delete this conversation.",
+        title: 'Delete Chat Session?',
+        html: `
+            <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                This will permanently delete this conversation and its entire research message history.
+            </p>
+        `,
         icon: 'warning',
         showCancelButton: true,
-        confirmButtonColor: '#f43f5e',
-        cancelButtonColor: '#8b5cf6',
-        confirmButtonText: 'Yes, delete it!'
+        confirmButtonColor: '#e11d48',
+        cancelButtonColor: isDark ? '#1e293b' : '#f1f5f9',
+        confirmButtonText: 'Yes, Delete',
+        cancelButtonText: 'Cancel',
+        reverseButtons: true,
+        focusCancel: true
     });
 
     if (result.isConfirmed) {
@@ -351,6 +393,9 @@ async function switchConversation(id) {
 
     // Fetch and populate active files for this conversation
     await fetchActiveFiles(id);
+    if (typeof updateKnowledgeGraphBadge === 'function') {
+        updateKnowledgeGraphBadge(id);
+    }
 }
 
 async function fetchActiveFiles(conversationId) {
@@ -469,10 +514,12 @@ async function loadConversationsWithoutSwitching() {
         if (data.data) {
             data.data.forEach(conv => {
                 const wrapper = document.createElement("div");
+                wrapper.id = `conversation-${conv.id}`;
+                wrapper.dataset.convId = conv.id;
                 wrapper.className = `group flex items-center justify-between p-2 rounded-lg transition-all duration-200 cursor-pointer ${currentConversationId === conv.id ? 'bg-brand-50 border border-brand-200 dark:bg-brand-900/20 dark:border-brand-500/30 shadow-sm' : 'hover:bg-gray-50 dark:hover:bg-white/5 border border-transparent'}`;
 
                 const btn = document.createElement("button");
-                btn.className = `flex-1 text-left text-xs font-bold tracking-wider truncate mr-2 ${currentConversationId === conv.id ? 'text-brand-600 dark:text-brand-400' : 'text-gray-500 dark:text-gray-400 group-hover:text-gray-800 dark:group-hover:text-gray-200'}`;
+                btn.className = `conv-title-btn flex-1 text-left text-xs font-bold tracking-wider truncate mr-2 ${currentConversationId === conv.id ? 'text-brand-600 dark:text-brand-400' : 'text-gray-500 dark:text-gray-400 group-hover:text-gray-800 dark:group-hover:text-gray-200'}`;
                 btn.textContent = conv.title;
                 btn.onclick = () => switchConversation(conv.id);
 
@@ -559,55 +606,27 @@ function addFileCard(filename) {
     const existing = Array.from(list.querySelectorAll("p[title]")).find(p => p.getAttribute("title") === filename);
     if (existing) return;
 
-    const ext = filename.split('.').pop().toLowerCase();
-    let icon = "description";
-    let iconColorClass = "text-brand-600 dark:text-brand-400";
-    let bgColorClass = "bg-brand-500/10 border-brand-500/20";
-
-    if (ext === "pdf") {
-        icon = "picture_as_pdf";
-        iconColorClass = "text-rose-600 dark:text-rose-400";
-        bgColorClass = "bg-rose-500/10 border-rose-500/20";
-    } else if (["docx", "doc", "txt", "md"].includes(ext)) {
-        icon = "article";
-        iconColorClass = "text-blue-600 dark:text-blue-400";
-        bgColorClass = "bg-blue-500/10 border-blue-500/20";
-    } else if (["xlsx", "xls", "csv"].includes(ext)) {
-        icon = "table_chart";
-        iconColorClass = "text-emerald-600 dark:text-emerald-400";
-        bgColorClass = "bg-emerald-500/10 border-emerald-500/20";
-    } else if (ext === "pptx") {
-        icon = "slideshow";
-        iconColorClass = "text-orange-600 dark:text-orange-400";
-        bgColorClass = "bg-orange-500/10 border-orange-500/20";
-    } else if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) {
-        icon = "image";
-        iconColorClass = "text-amber-600 dark:text-amber-400";
-        bgColorClass = "bg-amber-500/10 border-amber-500/20";
-    } else if (["mp3", "wav", "m4a"].includes(ext)) {
-        icon = "audiotrack";
-        iconColorClass = "text-indigo-600 dark:text-indigo-400";
-        bgColorClass = "bg-indigo-500/10 border-indigo-500/20";
-    } else if (["mp4", "mov", "mkv"].includes(ext)) {
-        icon = "video_library";
-        iconColorClass = "text-cyan-600 dark:text-cyan-400";
-        bgColorClass = "bg-cyan-500/10 border-cyan-500/20";
-    }
+    const meta = getIngestChannelMeta(filename);
 
     const card = document.createElement("div");
-    card.className = "glass-card border border-slate-200 dark:border-white/5 rounded-xl p-3 flex items-center gap-3 animate-in fade-in slide-in-from-bottom-2 duration-300 hover:border-brand-500/30 transition-all group/card relative overflow-hidden";
+    card.className = "apple-card-spring glass-card border border-slate-200/90 dark:border-white/10 rounded-2xl p-2.5 flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-2 duration-300 hover:border-indigo-400/50 hover:shadow-[0_2px_12px_rgba(0,0,0,0.04)] transition-all group/card relative overflow-hidden";
     card.innerHTML = `
-        <div class="w-8 h-8 rounded-lg ${bgColorClass} border flex items-center justify-center flex-shrink-0">
-            <span class="material-symbols-rounded ${iconColorClass} text-base">${icon}</span>
+        <div class="w-7 h-7 rounded-xl ${meta.tagBg} flex items-center justify-center shrink-0">
+            <span class="material-symbols-rounded ${meta.iconColor} text-base">${meta.icon}</span>
         </div>
         <div class="flex-1 min-w-0">
-            <p class="text-xs font-semibold text-slate-700 dark:text-slate-100 truncate pr-6" title="${filename}">${filename}</p>
-            <p class="text-[9px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-bold">
-                <span class="w-1.5 h-1.5 bg-emerald-500 rounded-full animate-pulse"></span> Ready
-            </p>
+            <div class="flex items-center gap-1.5">
+                <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate pr-6" title="${filename}">${meta.cleanName}</p>
+            </div>
+            <div class="flex items-center gap-1.5 mt-0.5">
+                <span class="text-[8.5px] font-bold px-1.5 py-0.2 rounded-md ${meta.tagBg} uppercase tracking-wider">${meta.tag}</span>
+                <span class="text-[9px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-semibold">
+                    <span class="w-1.5 h-1.5 bg-emerald-500 rounded-full"></span> Ready
+                </span>
+            </div>
         </div>
         <button onclick="deleteFileWorkspace(event, '${filename}', this.closest('.glass-card'))" 
-                class="absolute right-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 opacity-0 group-hover/card:opacity-100 transition-all duration-200" 
+                class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 opacity-0 group-hover/card:opacity-100 transition-all duration-200" 
                 title="Remove File">
             <span class="material-symbols-rounded text-base">delete</span>
         </button>
@@ -619,24 +638,58 @@ function addFileCard(filename) {
 async function deleteFileWorkspace(event, filename, cardElement) {
     event.stopPropagation();
 
+    const isDark = document.documentElement.classList.contains('dark');
+    
+    // Format human-friendly display name and channel styling
+    let cleanName = filename;
+    let icon = "description";
+    let iconColor = "text-brand-500";
+    let iconBg = "bg-brand-500/10 border-brand-500/20";
+
+    if (filename.startsWith("youtube_")) {
+        icon = "smart_display";
+        iconColor = "text-rose-500";
+        iconBg = "bg-rose-500/10 border-rose-500/20";
+        const parts = filename.replace(/^youtube_[^_]+_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    } else if (filename.startsWith("web_")) {
+        icon = "public";
+        iconColor = "text-teal-500";
+        iconBg = "bg-teal-500/10 border-teal-500/20";
+        const parts = filename.replace(/^web_[^_]+_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    } else if (filename.startsWith("github_")) {
+        icon = "terminal";
+        iconColor = "text-purple-500";
+        iconBg = "bg-purple-500/10 border-purple-500/20";
+        const parts = filename.replace(/^github_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, "/");
+    }
+
     const result = await Swal.fire({
         title: 'Delete Document?',
-        text: `Are you sure you want to remove ${filename} from your workspace knowledge base?`,
+        html: `
+            <p class="text-xs text-slate-500 dark:text-slate-400 mb-3.5 leading-relaxed">
+                Are you sure you want to remove this document from your workspace knowledge base?
+            </p>
+            <div class="p-3 rounded-2xl bg-slate-100/90 dark:bg-slate-800/90 border border-slate-200/80 dark:border-white/10 flex items-center gap-3 text-left shadow-sm">
+                <div class="w-9 h-9 rounded-xl ${iconBg} border flex items-center justify-center shrink-0">
+                    <span class="material-symbols-rounded ${iconColor} text-lg">${icon}</span>
+                </div>
+                <div class="min-w-0 flex-1">
+                    <p class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${cleanName}</p>
+                    <p class="text-[10px] text-slate-400 dark:text-slate-500 font-mono truncate mt-0.5">${filename}</p>
+                </div>
+            </div>
+        `,
         icon: 'warning',
         showCancelButton: true,
-        confirmButtonColor: '#ef4444',
-        cancelButtonColor: '#1f2937',
-        confirmButtonText: 'Delete',
+        confirmButtonColor: '#e11d48',
+        cancelButtonColor: isDark ? '#1e293b' : '#f1f5f9',
+        confirmButtonText: 'Yes, Delete',
         cancelButtonText: 'Cancel',
-        background: '#ffffff',
-        color: '#1f2937',
-        customClass: {
-            popup: 'rounded-2xl shadow-2xl border border-gray-100 font-sans',
-            title: 'text-xl font-bold text-gray-800',
-            htmlContainer: 'text-sm text-gray-500',
-            confirmButton: 'rounded-xl px-5 py-2.5 text-sm font-bold shadow-lg hover:shadow-red-500/30 transition-all',
-            cancelButton: 'rounded-xl px-5 py-2.5 text-sm font-medium hover:bg-gray-100 transition-all'
-        }
+        reverseButtons: true,
+        focusCancel: true
     });
 
     if (result.isConfirmed) {
@@ -719,9 +772,17 @@ async function handleFileUpload(files) {
         const data = await response.json();
 
         if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ ${data.data.filename || file.name} already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
             showToast("Upload accepted! Processing in background...", "info");
             if (data.data && data.data.task_id) {
-                pollTaskStatus(data.data.task_id, data.data.filename);
+                trackIngestionProgress(data.data.task_id, data.data.filename);
             } else {
                 addFileCard(data.data.filename);
             }
@@ -737,10 +798,356 @@ async function handleFileUpload(files) {
     }
 }
 
-async function pollTaskStatus(taskId, filename) {
+// ==========================================
+// REAL-TIME INGESTION STREAMING (SSE) - APPLE MINIMALIST
+// ==========================================
+
+function getIngestChannelMeta(filename) {
+    let cleanName = filename;
+    let tag = "FILE";
+    let icon = "description";
+    let iconColor = "text-indigo-600 dark:text-indigo-400";
+    let tagBg = "bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/80 dark:border-indigo-500/20 text-indigo-700 dark:text-indigo-300";
+
+    const ext = filename.split('.').pop().toLowerCase();
+
+    if (filename.startsWith("youtube_")) {
+        tag = "YouTube";
+        icon = "smart_display";
+        iconColor = "text-rose-600 dark:text-rose-400";
+        tagBg = "bg-rose-50 dark:bg-rose-500/10 border border-rose-200/80 dark:border-rose-500/20 text-rose-700 dark:text-rose-300";
+        const parts = filename.replace(/^youtube_[^_]+_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    } else if (filename.startsWith("web_")) {
+        tag = "Web";
+        icon = "public";
+        iconColor = "text-sky-600 dark:text-sky-400";
+        tagBg = "bg-sky-50 dark:bg-sky-500/10 border border-sky-200/80 dark:border-sky-500/20 text-sky-700 dark:text-sky-300";
+        const parts = filename.replace(/^web_[^_]+_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    } else if (filename.startsWith("github_")) {
+        tag = "GitHub";
+        icon = "terminal";
+        iconColor = "text-purple-600 dark:text-purple-400";
+        tagBg = "bg-purple-50 dark:bg-purple-500/10 border border-purple-200/80 dark:border-purple-500/20 text-purple-700 dark:text-purple-300";
+        const parts = filename.replace(/^github_/, "").replace(/_\d+\.md$/, "");
+        cleanName = parts.replace(/_/g, "/");
+    } else if (ext === "pdf") {
+        tag = "PDF";
+        icon = "picture_as_pdf";
+        iconColor = "text-indigo-600 dark:text-indigo-400";
+        tagBg = "bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/80 dark:border-indigo-500/20 text-indigo-700 dark:text-indigo-300";
+    } else if (["docx", "doc", "txt", "md"].includes(ext)) {
+        tag = "Doc";
+        icon = "article";
+        iconColor = "text-blue-600 dark:text-blue-400";
+        tagBg = "bg-blue-50 dark:bg-blue-500/10 border border-blue-200/80 dark:border-blue-500/20 text-blue-700 dark:text-blue-300";
+    } else if (["xlsx", "xls", "csv"].includes(ext)) {
+        tag = "Data";
+        icon = "table_chart";
+        iconColor = "text-emerald-600 dark:text-emerald-400";
+        tagBg = "bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20 text-emerald-700 dark:text-emerald-300";
+    } else if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) {
+        tag = "Image";
+        icon = "image";
+        iconColor = "text-amber-600 dark:text-amber-400";
+        tagBg = "bg-amber-50 dark:bg-amber-500/10 border border-amber-200/80 dark:border-amber-500/20 text-amber-700 dark:text-amber-300";
+    } else if (["mp3", "wav", "m4a"].includes(ext)) {
+        tag = "Audio";
+        icon = "audiotrack";
+        iconColor = "text-violet-600 dark:text-violet-400";
+        tagBg = "bg-violet-50 dark:bg-violet-500/10 border border-violet-200/80 dark:border-violet-500/20 text-violet-700 dark:text-violet-300";
+    } else if (["mp4", "mov", "mkv"].includes(ext)) {
+        tag = "Video";
+        icon = "video_library";
+        iconColor = "text-cyan-600 dark:text-cyan-400";
+        tagBg = "bg-cyan-50 dark:bg-cyan-500/10 border border-cyan-200/80 dark:border-cyan-500/20 text-cyan-700 dark:text-cyan-300";
+    }
+
+    return { cleanName, tag, icon, iconColor, tagBg };
+}
+
+function updateActiveIngestionTrayCount() {
+    const tray = document.getElementById("active-ingestions-tray");
+    const list = document.getElementById("active-ingestions-list");
+    const countBadge = document.getElementById("active-ingestions-count");
+    if (!tray || !list) return;
+
+    const count = list.children.length;
+    if (count > 0) {
+        tray.classList.remove("hidden");
+        if (countBadge) countBadge.textContent = `${count} Active`;
+    } else {
+        tray.classList.add("hidden");
+    }
+}
+
+function updateCardPipelineStepper(card, stage, progress) {
+    if (!card) return;
+    const stepElements = card.querySelectorAll("[data-step]");
+    if (!stepElements || stepElements.length < 4) return;
+
+    const upperStage = (stage || "").toUpperCase();
+    const pct = typeof progress === 'number' ? progress : 0;
+
+    // Determine state for each step: 0 = pending, 1 = active, 2 = done
+    let stepStates = [0, 0, 0, 0];
+    let activeStepNum = 1;
+
+    if (upperStage === "COMPLETED" || pct >= 100) {
+        stepStates = [2, 2, 2, 2];
+        activeStepNum = 4;
+    } else if (upperStage === "GRAPH_RAG" || pct >= 85) {
+        stepStates = [2, 2, 2, 1]; // Parse, Split, Embed done; Graph active
+        activeStepNum = 4;
+    } else if (upperStage === "VECTORIZING" || pct >= 65) {
+        stepStates = [2, 2, 1, 0]; // Parse, Split done; Embed active
+        activeStepNum = 3;
+    } else if (upperStage === "CHUNKING" || upperStage === "STORING_DOCS" || pct >= 35) {
+        stepStates = [2, 1, 0, 0]; // Parse done; Split active
+        activeStepNum = 2;
+    } else {
+        // QUEUED, EXTRACTING, or pct < 35
+        stepStates = [1, 0, 0, 0]; // Parse active
+        activeStepNum = 1;
+    }
+
+    // Update Stage Counter Chip in Subtitle row
+    const stageChip = card.querySelector(".task-stage-chip");
+    if (stageChip) {
+        const stepNames = ["Parsing Content", "Splitting Chunks", "Generating Embeddings", "Extracting Graph"];
+        if (pct >= 100 || upperStage === "COMPLETED") {
+            stageChip.textContent = "All 4 steps complete ✓";
+            stageChip.className = "task-stage-chip font-medium text-emerald-600 dark:text-emerald-400";
+        } else {
+            stageChip.textContent = `Stage ${activeStepNum}/4 • ${stepNames[activeStepNum - 1]}`;
+            stageChip.className = "task-stage-chip font-medium text-indigo-600 dark:text-indigo-400 truncate";
+        }
+    }
+
+    stepElements.forEach((el, idx) => {
+        const state = stepStates[idx];
+        const dot = el.querySelector(".stage-dot");
+        const stepNum = idx + 1;
+
+        if (state === 2) {
+            // Completed (Apple Mint)
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-semibold transition-all duration-300 text-emerald-700 dark:text-emerald-300 bg-emerald-50/90 dark:bg-emerald-500/15 border border-emerald-200/70 dark:border-emerald-500/25";
+            if (dot) {
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[9px] font-bold shrink-0";
+                dot.innerHTML = `<span class="material-symbols-rounded text-[10px] leading-none">check</span>`;
+            }
+        } else if (state === 1) {
+            // Active (Apple Soft Indigo Pulsing)
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-2xs";
+            if (dot) {
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse shrink-0";
+                dot.textContent = stepNum;
+            }
+        } else {
+            // Pending (Muted Pastel Slate)
+            el.className = "stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent";
+            if (dot) {
+                dot.className = "stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium shrink-0";
+                dot.textContent = stepNum;
+            }
+        }
+    });
+}
+
+function trackIngestionProgress(taskId, filename) {
+    const list = document.getElementById("active-ingestions-list");
+    const meta = getIngestChannelMeta(filename);
+
+    const cardId = `ingestion-task-${taskId}`;
+    let card = document.getElementById(cardId);
+    if (!card && list) {
+        card = document.createElement("div");
+        card.id = cardId;
+        card.className = "apple-card-spring p-3 rounded-2xl bg-white/95 dark:bg-slate-900/85 border border-slate-200/90 dark:border-white/10 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.04)] dark:shadow-[0_4px_24px_-6px_rgba(0,0,0,0.4)] backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+        card.innerHTML = `
+            <!-- Row 1: Icon + Clean Full Filename + Progress Percent -->
+            <div class="flex items-center justify-between gap-2 mb-1.5">
+                <div class="flex items-center gap-2 min-w-0 flex-1">
+                    <div class="w-6 h-6 rounded-lg ${meta.tagBg} flex items-center justify-center shrink-0 shadow-2xs">
+                        <span class="material-symbols-rounded ${meta.iconColor} text-sm">${meta.icon}</span>
+                    </div>
+                    <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${meta.cleanName}</p>
+                </div>
+                <span class="task-pct px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/60 dark:border-indigo-500/20 text-[10px] font-mono font-bold text-indigo-600 dark:text-indigo-400 shrink-0">5%</span>
+            </div>
+
+            <!-- Row 2: Subtitle Row with Tag, Live Stage Chip, and Timer -->
+            <div class="flex items-center justify-between text-[9px] text-slate-400 dark:text-slate-500 mb-2 px-0.5">
+                <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="px-1.5 py-0.2 rounded-md ${meta.tagBg} font-bold tracking-wider uppercase text-[8px] shrink-0">${meta.tag}</span>
+                    <span class="task-stage-chip font-medium text-indigo-600 dark:text-indigo-400 truncate">Stage 1/4 • Parsing</span>
+                </div>
+                <span class="task-timer font-mono font-medium shrink-0">0.0s</span>
+            </div>
+
+            <!-- Apple Liquid Progress Bar -->
+            <div class="w-full h-1.5 bg-slate-100 dark:bg-white/5 rounded-full overflow-hidden p-[1px] my-2">
+                <div class="task-bar apple-progress-bar" style="width: 5%"></div>
+            </div>
+
+            <!-- 4-Stage Micro-Pipeline Stepper -->
+            <div class="task-stepper grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100/70 dark:bg-white/[0.03] border border-slate-200/60 dark:border-white/5 my-2">
+                <div data-step="1" class="stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-semibold transition-all duration-300 text-indigo-700 dark:text-indigo-300 bg-indigo-50/90 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 shadow-2xs">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-indigo-600 dark:bg-indigo-500 text-white flex items-center justify-center text-[8.5px] font-bold animate-pulse shrink-0">1</span>
+                    <span class="stage-label">Parse</span>
+                </div>
+                <div data-step="2" class="stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium shrink-0">2</span>
+                    <span class="stage-label">Split</span>
+                </div>
+                <div data-step="3" class="stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium shrink-0">3</span>
+                    <span class="stage-label">Embed</span>
+                </div>
+                <div data-step="4" class="stage-step flex items-center justify-center gap-1 py-1 px-1 rounded-lg text-[9px] font-medium transition-all duration-300 text-slate-400 dark:text-slate-500 bg-transparent border border-transparent">
+                    <span class="stage-dot w-3.5 h-3.5 rounded-full bg-slate-200/70 dark:bg-white/5 text-slate-400 dark:text-slate-500 flex items-center justify-center text-[8.5px] font-medium shrink-0">4</span>
+                    <span class="stage-label">Graph</span>
+                </div>
+            </div>
+
+            <!-- Footer: Live Stage Message & Spinner -->
+            <div class="flex items-center justify-between gap-2 text-[10.5px] text-slate-500 dark:text-slate-400 pt-0.5">
+                <span class="task-msg flex-1 min-w-0 truncate">Queued for indexing...</span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <span class="task-icon material-symbols-rounded text-xs text-indigo-500 animate-spin">progress_activity</span>
+                </div>
+            </div>
+        `;
+        list.appendChild(card);
+        updateActiveIngestionTrayCount();
+    }
+
+    const startTime = performance.now();
+    let isCompleted = false;
+    let sseSource = null;
+
+    const timerInterval = setInterval(() => {
+        if (isCompleted) {
+            clearInterval(timerInterval);
+            return;
+        }
+        const currentCard = document.getElementById(cardId);
+        if (!currentCard) {
+            clearInterval(timerInterval);
+            return;
+        }
+        const timerEl = currentCard.querySelector(".task-timer");
+        if (timerEl) {
+            const secs = ((performance.now() - startTime) / 1000).toFixed(1);
+            timerEl.textContent = `${secs}s`;
+        }
+    }, 100);
+
+    try {
+        const streamUrl = `${API_URL}/ingestion/stream/${taskId}`;
+        sseSource = new EventSource(streamUrl);
+
+        sseSource.addEventListener("progress", (e) => {
+            if (!e.data) return;
+            try {
+                const data = JSON.parse(e.data);
+                const currentCard = document.getElementById(cardId);
+                if (!currentCard) return;
+
+                const pctEl = currentCard.querySelector(".task-pct");
+                const barEl = currentCard.querySelector(".task-bar");
+                const msgEl = currentCard.querySelector(".task-msg");
+
+                if (pctEl && data.progress >= 0) pctEl.textContent = `${data.progress}%`;
+                if (barEl && data.progress >= 0) barEl.style.width = `${data.progress}%`;
+                if (msgEl && data.message) msgEl.textContent = data.message;
+
+                updateCardPipelineStepper(currentCard, data.stage, data.progress);
+            } catch (err) {
+                console.error("Error parsing progress SSE event:", err);
+            }
+        });
+
+        sseSource.addEventListener("complete", (e) => {
+            isCompleted = true;
+            clearInterval(timerInterval);
+            if (sseSource) sseSource.close();
+
+            let data = {};
+            try { if (e.data) data = JSON.parse(e.data); } catch (_) {}
+
+            const totalSecs = ((performance.now() - startTime) / 1000).toFixed(1);
+            const currentCard = document.getElementById(cardId);
+            if (currentCard) {
+                const pctEl = currentCard.querySelector(".task-pct");
+                const barEl = currentCard.querySelector(".task-bar");
+                const msgEl = currentCard.querySelector(".task-msg");
+                const iconEl = currentCard.querySelector(".task-icon");
+                const timerEl = currentCard.querySelector(".task-timer");
+
+                if (timerEl) {
+                    timerEl.textContent = `⏱ ${totalSecs}s`;
+                    timerEl.className = "task-timer text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold";
+                }
+                if (pctEl) {
+                    pctEl.textContent = "✓ Ready";
+                    pctEl.className = "task-pct px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400";
+                }
+                if (barEl) {
+                    barEl.style.width = "100%";
+                    barEl.className = "task-bar apple-progress-bar apple-progress-bar-success";
+                }
+                if (msgEl) msgEl.textContent = data.message || "Indexing complete";
+                if (iconEl) {
+                    iconEl.textContent = "check_circle";
+                    iconEl.className = "task-icon material-symbols-rounded text-xs text-emerald-500 shrink-0";
+                }
+
+                currentCard.className = "apple-card-spring p-3 rounded-2xl bg-emerald-50/40 dark:bg-emerald-950/20 border border-emerald-300/80 dark:border-emerald-500/30 shadow-[0_4px_20px_-4px_rgba(16,185,129,0.1)] backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+                updateCardPipelineStepper(currentCard, "COMPLETED", 100);
+
+                showToast(`Indexed ${meta.cleanName} (${data.chunks_processed || 0} chunks in ${totalSecs}s)`, "success");
+                addFileCard(filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+
+                setTimeout(() => {
+                    currentCard.style.transform = "translateY(-6px) scale(0.98)";
+                    currentCard.style.opacity = "0";
+                    setTimeout(() => {
+                        currentCard.remove();
+                        updateActiveIngestionTrayCount();
+                    }, 400);
+                }, 1200);
+            }
+        });
+
+        sseSource.addEventListener("error", (e) => {
+            if (isCompleted) return;
+            console.warn("SSE connection error for task", taskId, e);
+            clearInterval(timerInterval);
+            if (sseSource) sseSource.close();
+
+            // Seamless fallback to polling
+            pollTaskStatus(taskId, filename, startTime);
+        });
+
+    } catch (err) {
+        console.warn("Could not initiate EventSource, falling back to polling:", err);
+        clearInterval(timerInterval);
+        pollTaskStatus(taskId, filename, startTime);
+    }
+}
+
+async function pollTaskStatus(taskId, filename, existingStartTime) {
     const pollInterval = 2000;
     const maxRetries = 150; // up to 5 minutes
     let retries = 0;
+    const cardId = `ingestion-task-${taskId}`;
+    const startTime = existingStartTime || performance.now();
+    const meta = getIngestChannelMeta(filename);
 
     const poll = async () => {
         try {
@@ -748,13 +1155,100 @@ async function pollTaskStatus(taskId, filename) {
             const data = await resp.json();
             if (resp.ok && data.status === 200 && data.data) {
                 const task = data.data;
+                const currentCard = document.getElementById(cardId);
+
+                if (currentCard) {
+                    const timerEl = currentCard.querySelector(".task-timer");
+                    if (timerEl) {
+                        const secs = ((performance.now() - startTime) / 1000).toFixed(1);
+                        timerEl.textContent = `${secs}s`;
+                    }
+                }
+
                 if (task.status === "COMPLETED") {
-                    showToast(`Successfully indexed ${filename} (${task.chunks_processed || 0} chunks)`, "success");
-                    addFileCard(filename);
+                    const totalSecs = ((performance.now() - startTime) / 1000).toFixed(1);
+                    if (currentCard) {
+                        const pctEl = currentCard.querySelector(".task-pct");
+                        const barEl = currentCard.querySelector(".task-bar");
+                        const msgEl = currentCard.querySelector(".task-msg");
+                        const iconEl = currentCard.querySelector(".task-icon");
+                        const timerEl = currentCard.querySelector(".task-timer");
+
+                        if (timerEl) {
+                            timerEl.textContent = `⏱ ${totalSecs}s`;
+                            timerEl.className = "task-timer text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold";
+                        }
+                        if (pctEl) {
+                            pctEl.textContent = "✓ Ready";
+                            pctEl.className = "task-pct px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/80 dark:border-emerald-500/20 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400";
+                        }
+                        if (barEl) {
+                            barEl.style.width = "100%";
+                            barEl.className = "task-bar apple-progress-bar apple-progress-bar-success";
+                        }
+                        if (msgEl) msgEl.textContent = `Indexed ${task.chunks_processed || 0} chunks`;
+                        if (iconEl) {
+                            iconEl.textContent = "check_circle";
+                            iconEl.className = "task-icon material-symbols-rounded text-xs text-emerald-500 shrink-0";
+                        }
+
+                        currentCard.className = "apple-card-spring p-3 rounded-2xl bg-emerald-50/40 dark:bg-emerald-950/20 border border-emerald-300/80 dark:border-emerald-500/30 shadow-[0_4px_20px_-4px_rgba(16,185,129,0.1)] backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+                        updateCardPipelineStepper(currentCard, "COMPLETED", 100);
+
+                        showToast(`Indexed ${meta.cleanName} (${task.chunks_processed || 0} chunks in ${totalSecs}s)`, "success");
+                        addFileCard(filename);
+                        if (typeof updateKnowledgeGraphBadge === 'function') {
+                            updateKnowledgeGraphBadge(currentConversationId);
+                        }
+
+                        setTimeout(() => {
+                            currentCard.style.transform = "translateY(-6px) scale(0.98)";
+                            currentCard.style.opacity = "0";
+                            setTimeout(() => {
+                                currentCard.remove();
+                                updateActiveIngestionTrayCount();
+                            }, 400);
+                        }, 1200);
+                    } else {
+                        showToast(`Successfully indexed ${filename} (${task.chunks_processed || 0} chunks)`, "success");
+                        addFileCard(filename);
+                        if (typeof updateKnowledgeGraphBadge === 'function') {
+                            updateKnowledgeGraphBadge(currentConversationId);
+                        }
+                    }
                     return;
                 } else if (task.status === "FAILED") {
                     showToast(`Failed to process ${filename}: ${task.error_message || 'Processing error'}`, "error");
+                    if (currentCard) {
+                        currentCard.className = "apple-card-spring p-3 rounded-2xl bg-rose-50/60 dark:bg-rose-950/30 border border-rose-300/80 dark:border-rose-500/30 shadow-sm backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+                        const msgEl = currentCard.querySelector(".task-msg");
+                        if (msgEl) msgEl.textContent = task.error_message || "Ingestion failed";
+                        const iconEl = currentCard.querySelector(".task-icon");
+                        if (iconEl) {
+                            iconEl.textContent = "error";
+                            iconEl.className = "task-icon material-symbols-rounded text-xs text-rose-500 shrink-0";
+                        }
+                        const pctEl = currentCard.querySelector(".task-pct");
+                        if (pctEl) {
+                            pctEl.textContent = "Failed";
+                            pctEl.className = "task-pct px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-[10px] font-bold";
+                        }
+                        setTimeout(() => {
+                            currentCard.remove();
+                            updateActiveIngestionTrayCount();
+                        }, 5000);
+                    }
                     return;
+                } else {
+                    // Task still processing
+                    if (currentCard) {
+                        const pct = Math.min(85, 20 + retries * 5);
+                        const pctEl = currentCard.querySelector(".task-pct");
+                        const barEl = currentCard.querySelector(".task-bar");
+                        if (pctEl) pctEl.textContent = `${pct}%`;
+                        if (barEl) barEl.style.width = `${pct}%`;
+                        updateCardPipelineStepper(currentCard, "PROCESSING", pct);
+                    }
                 }
             }
         } catch (e) {
@@ -766,6 +1260,11 @@ async function pollTaskStatus(taskId, filename) {
             setTimeout(poll, pollInterval);
         } else {
             showToast(`Processing timed out for ${filename}`, "error");
+            const currentCard = document.getElementById(cardId);
+            if (currentCard) {
+                currentCard.remove();
+                updateActiveIngestionTrayCount();
+            }
         }
     };
 
@@ -808,10 +1307,19 @@ async function handlePaste() {
         });
         const data = await response.json();
         if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ Snippet content already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                document.getElementById("paste-area").value = "";
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
             showToast("Content accepted! Processing in background...", "info");
             document.getElementById("paste-area").value = "";
             if (data.data && data.data.task_id) {
-                pollTaskStatus(data.data.task_id, data.data.filename);
+                trackIngestionProgress(data.data.task_id, data.data.filename);
             } else {
                 addFileCard(data.data.filename);
             }
@@ -822,42 +1330,280 @@ async function handlePaste() {
 }
 
 // ==========================================
+// MULTI-CHANNEL INGESTION (WEB, YOUTUBE, GITHUB)
+// ==========================================
+
+async function ensureConversationForIngest(defaultTitle = "New Research Chat") {
+    if (!currentConversationId) {
+        try {
+            const resp = await fetch(`${API_URL}/tools/conversations`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ title: defaultTitle })
+            });
+            const convData = await resp.json();
+            if (convData.status === 200 && convData.data) {
+                currentConversationId = convData.data.id;
+                await loadConversationsWithoutSwitching();
+                switchConversation(currentConversationId);
+            }
+        } catch (err) {
+            console.error("Failed to auto-create conversation for ingest:", err);
+        }
+    }
+    return currentConversationId;
+}
+
+function switchIngestTab(tab) {
+    const tabs = ['file', 'web', 'youtube', 'github'];
+    tabs.forEach(t => {
+        const btn = document.getElementById(`ingest-tab-btn-${t}`);
+        const panel = document.getElementById(`ingest-panel-${t}`);
+        if (!btn || !panel) return;
+
+        if (t === tab) {
+            btn.className = "py-1.5 px-1 rounded-xl bg-white dark:bg-white/10 text-indigo-600 dark:text-white shadow-[0_2px_8px_rgba(0,0,0,0.06)] dark:shadow-[0_2px_10px_rgba(0,0,0,0.4)] flex flex-col items-center gap-0.5 transition-all font-semibold";
+            panel.classList.remove("hidden");
+            panel.classList.add("block");
+        } else {
+            btn.className = "py-1.5 px-1 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/40 dark:hover:bg-white/5 flex flex-col items-center gap-0.5 transition-all";
+            panel.classList.remove("block");
+            panel.classList.add("hidden");
+        }
+    });
+}
+
+function clearIngestInput(inputId) {
+    const el = document.getElementById(inputId);
+    if (el) {
+        el.value = "";
+        el.focus();
+        const clearBtn = el.parentElement ? el.parentElement.querySelector(".clear-btn") : null;
+        if (clearBtn) clearBtn.classList.add("hidden");
+    }
+}
+
+// Bind live clear button toggling on URL inputs
+document.addEventListener("DOMContentLoaded", () => {
+    ['ingest-web-url', 'ingest-youtube-url', 'ingest-github-url'].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('input', () => {
+            const clearBtn = el.parentElement ? el.parentElement.querySelector(".clear-btn") : null;
+            if (clearBtn) {
+                if (el.value.trim().length > 0) {
+                    clearBtn.classList.remove("hidden");
+                } else {
+                    clearBtn.classList.add("hidden");
+                }
+            }
+        });
+    });
+});
+
+async function handleUrlIngest() {
+    const input = document.getElementById("ingest-web-url");
+    const submitBtn = document.getElementById("ingest-web-submit");
+    if (!input) return;
+
+    const url = input.value.trim();
+    if (!url) {
+        showToast("Please enter a valid webpage URL", "error");
+        return;
+    }
+
+    try {
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-xs animate-spin">progress_activity</span>';
+        }
+
+        await ensureConversationForIngest("Web Article Research");
+
+        const response = await fetch(`${API_URL}/ingestion/url`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: url, conversation_id: currentConversationId })
+        });
+
+        const data = await response.json();
+        if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ Web article already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                input.value = "";
+                const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+                if (clearBtn) clearBtn.classList.add("hidden");
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
+            showToast("Web article accepted! Indexing in background...", "info");
+            input.value = "";
+            const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+            if (clearBtn) clearBtn.classList.add("hidden");
+            if (data.data && data.data.task_id) {
+                trackIngestionProgress(data.data.task_id, data.data.filename);
+            }
+        } else {
+            throw new Error(data.message || data.detail || "Failed to ingest web article");
+        }
+    } catch (err) {
+        showToast(err.message, "error");
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = '<span>Scrape</span><span class="material-symbols-rounded text-xs">arrow_forward</span>';
+        }
+    }
+}
+
+async function handleYouTubeIngest() {
+    const input = document.getElementById("ingest-youtube-url");
+    const submitBtn = document.getElementById("ingest-youtube-submit");
+    if (!input) return;
+
+    const url = input.value.trim();
+    if (!url) {
+        showToast("Please enter a valid YouTube URL", "error");
+        return;
+    }
+
+    try {
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-xs animate-spin">progress_activity</span>';
+        }
+
+        await ensureConversationForIngest("YouTube Video Research");
+
+        const response = await fetch(`${API_URL}/ingestion/youtube`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: url, conversation_id: currentConversationId })
+        });
+
+        const data = await response.json();
+        if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ YouTube video already indexed — reused embeddings (0 tokens used)`, "success");
+                input.value = "";
+                const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+                if (clearBtn) clearBtn.classList.add("hidden");
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
+            showToast("YouTube video accepted! Indexing transcript in background...", "info");
+            input.value = "";
+            const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+            if (clearBtn) clearBtn.classList.add("hidden");
+            if (data.data && data.data.task_id) {
+                trackIngestionProgress(data.data.task_id, data.data.filename);
+            }
+        } else {
+            throw new Error(data.message || data.detail || "Failed to ingest YouTube video");
+        }
+    } catch (err) {
+        showToast(err.message, "error");
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = '<span>Fetch</span><span class="material-symbols-rounded text-xs">arrow_forward</span>';
+        }
+    }
+}
+
+async function handleGitHubIngest() {
+    const input = document.getElementById("ingest-github-url");
+    const submitBtn = document.getElementById("ingest-github-submit");
+    if (!input) return;
+
+    const url = input.value.trim();
+    if (!url) {
+        showToast("Please enter a valid GitHub repository URL", "error");
+        return;
+    }
+
+    try {
+        if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="material-symbols-rounded text-xs animate-spin">progress_activity</span>';
+        }
+
+        await ensureConversationForIngest("GitHub Repository Research");
+
+        const response = await fetch(`${API_URL}/ingestion/github`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: url, conversation_id: currentConversationId })
+        });
+
+        const data = await response.json();
+        if (response.ok && data.status === 200) {
+            if (data.data && data.data.already_indexed) {
+                showToast(`✨ Repository docs already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                input.value = "";
+                const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+                if (clearBtn) clearBtn.classList.add("hidden");
+                addFileCard(data.data.filename);
+                if (typeof updateKnowledgeGraphBadge === 'function') {
+                    updateKnowledgeGraphBadge(currentConversationId);
+                }
+                return;
+            }
+            showToast("GitHub repository accepted! Indexing docs in background...", "info");
+            input.value = "";
+            const clearBtn = input.parentElement ? input.parentElement.querySelector(".clear-btn") : null;
+            if (clearBtn) clearBtn.classList.add("hidden");
+            if (data.data && data.data.task_id) {
+                trackIngestionProgress(data.data.task_id, data.data.filename);
+            }
+        } else {
+            throw new Error(data.message || data.detail || "Failed to ingest GitHub repository");
+        }
+    } catch (err) {
+        showToast(err.message, "error");
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = '<span>Ingest</span><span class="material-symbols-rounded text-xs">arrow_forward</span>';
+        }
+    }
+}
+
+// ==========================================
 // 5. SESSION RESET (SWEETALERT2)
 // ==========================================
 async function resetSession() {
+    const isDark = document.documentElement.classList.contains('dark');
     const result = await Swal.fire({
-        title: 'Clear Workspace?',
-        text: "This will remove all uploaded documents and chat history.",
+        title: 'Clear Studio Workspace?',
+        html: `
+            <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                This will clear all uploaded documents, scraped articles, and active chat history from this workspace.
+            </p>
+        `,
         icon: 'warning',
         showCancelButton: true,
-        confirmButtonColor: '#ef4444',
-        cancelButtonColor: '#1f2937',
-        confirmButtonText: 'Yes, clear it',
+        confirmButtonColor: '#e11d48',
+        cancelButtonColor: isDark ? '#1e293b' : '#f1f5f9',
+        confirmButtonText: 'Yes, Clear All',
         cancelButtonText: 'Cancel',
-        background: '#ffffff',
-        color: '#1f2937',
-        iconColor: '#ef4444',
         reverseButtons: true,
-        backdrop: true, // CSS Blur effect
-        customClass: {
-            popup: 'rounded-2xl shadow-2xl border border-gray-100 font-sans',
-            title: 'text-xl font-bold text-gray-800',
-            htmlContainer: 'text-sm text-gray-500',
-            confirmButton: 'rounded-xl px-5 py-2.5 text-sm font-bold shadow-lg hover:shadow-red-500/30 transition-all',
-            cancelButton: 'rounded-xl px-5 py-2.5 text-sm font-medium hover:bg-gray-100 transition-all'
-        }
+        focusCancel: true
     });
 
     if (result.isConfirmed) {
         Swal.fire({
             title: 'Cleaning up...',
-            html: '<span class="text-xs text-gray-400">This may take a second</span>',
+            html: '<span class="text-xs text-slate-400">Removing workspace assets...</span>',
             didOpen: () => { Swal.showLoading() },
-            background: 'rgba(255, 255, 255, 0.9)',
-            backdrop: true,
             allowOutsideClick: false,
-            showConfirmButton: false,
-            customClass: { popup: 'rounded-2xl' }
+            showConfirmButton: false
         });
 
         try {
@@ -909,7 +1655,7 @@ async function resetSession() {
 function setMode(mode) {
     currentMode = mode;
 
-    const activeClasses = ['active', 'bg-brand-600', 'bg-brand-500', 'text-white', 'shadow-md', 'shadow-lg', 'shadow-brand-500/25'];
+    const activeClasses = ['active', 'bg-brand-600', 'bg-brand-500', 'bg-indigo-600', 'text-white', 'shadow-md', 'shadow-lg', 'shadow-brand-500/25', 'shadow-indigo-500/25'];
     const inactiveClasses = ['text-slate-600', 'dark:text-slate-400', 'hover:text-slate-900', 'dark:hover:text-white'];
 
     document.querySelectorAll('.mode-btn').forEach(btn => {
@@ -920,18 +1666,26 @@ function setMode(mode) {
     const activeBtn = document.querySelector(`.mode-btn[data-mode="${mode}"]`);
     if (activeBtn) {
         activeBtn.classList.remove(...inactiveClasses);
-        activeBtn.classList.add('active', 'bg-brand-600', 'text-white', 'shadow-md');
+        if (mode === 'deep_research') {
+            activeBtn.classList.add('active', 'bg-indigo-600', 'text-white', 'shadow-md', 'shadow-indigo-500/25');
+        } else {
+            activeBtn.classList.add('active', 'bg-brand-600', 'text-white', 'shadow-md');
+        }
     }
 
     const labels = {
         chat: "Auto Routing (AI Decides)",
+        deep_research: "Deep Research (Autonomous Multi-Hop)",
         summarize: "Strict Summarization",
         compare: "Multi-Doc Comparison",
         extract: "Structured Data Extraction",
         insight: "Strategic Insights"
     };
-    document.getElementById("mode-label").textContent = labels[mode];
-    showToast(`Switched to ${mode.charAt(0).toUpperCase() + mode.slice(1)} mode`, "info");
+    const modeLabel = document.getElementById("mode-label");
+    if (modeLabel) {
+        modeLabel.textContent = labels[mode] || mode;
+    }
+    showToast(`Switched to ${mode === 'deep_research' ? 'Deep Research' : mode.charAt(0).toUpperCase() + mode.slice(1)} mode`, "info");
 }
 
 // ==========================================
@@ -984,6 +1738,8 @@ function appendBotStreamMessage(id) {
             <span class="material-symbols-rounded text-lg">terminal</span>
         </div>
         <div class="flex-1 min-w-0 max-w-4xl">
+            <!-- Real-time Deep Research Stepper Container -->
+            <div class="research-stepper-container hidden mb-3.5"></div>
             <div class="message-content glass-card border border-slate-200/80 dark:border-white/5 text-slate-800 dark:text-slate-200 w-full overflow-hidden px-6 py-5 rounded-2xl rounded-tl-none text-[13.5px] leading-relaxed prose prose-p:my-1.5 prose-ul:my-1 break-words">
                 <p></p>
             </div>
@@ -1005,6 +1761,161 @@ function appendBotStreamMessage(id) {
 
     history.scrollTop = history.scrollHeight;
     return div;
+}
+
+// ==========================================
+// DEEP RESEARCH STEPPER & ACCORDION
+// ==========================================
+function handleResearchStep(stepData) {
+    if (!activeStreamMessageId) return;
+    const div = document.getElementById(activeStreamMessageId);
+    if (!div) return;
+
+    const container = div.querySelector(".research-stepper-container");
+    if (!container) return;
+
+    // Check if this step already exists
+    const existingIndex = activeStreamStepperSteps.findIndex(s => s.step_id === stepData.step_id);
+    if (existingIndex >= 0) {
+        activeStreamStepperSteps[existingIndex] = {
+            ...activeStreamStepperSteps[existingIndex],
+            ...stepData
+        };
+    } else {
+        activeStreamStepperSteps.push({
+            step_id: stepData.step_id,
+            title: stepData.title || "Research Step",
+            detail: stepData.detail || "",
+            status: stepData.status || "active"
+        });
+    }
+
+    renderLiveStepper(container, activeStreamStepperSteps);
+    triggerSmoothScroll();
+}
+
+function renderLiveStepper(container, steps) {
+    if (!container || !steps.length) return;
+    container.classList.remove("hidden");
+
+    const completedCount = steps.filter(s => s.status === "completed").length;
+    const isOngoing = steps.some(s => s.status === "active");
+
+    const stepsHtml = steps.map((step) => {
+        const isDone = step.status === "completed";
+        const iconHtml = isDone
+            ? `<div class="w-5 h-5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 flex items-center justify-center shrink-0">
+                 <span class="material-symbols-rounded text-xs">check</span>
+               </div>`
+            : `<div class="w-5 h-5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-500 flex items-center justify-center shrink-0 relative">
+                 <span class="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-indigo-400 opacity-75"></span>
+                 <span class="material-symbols-rounded text-xs animate-spin">progress_activity</span>
+               </div>`;
+
+        const titleClass = isDone
+            ? "text-slate-700 dark:text-slate-300 font-medium"
+            : "text-indigo-600 dark:text-indigo-400 font-bold";
+
+        const detailClass = isDone
+            ? "text-slate-400 dark:text-slate-500"
+            : "text-slate-600 dark:text-slate-300 font-medium";
+
+        return `
+            <div class="flex items-start gap-2.5 transition-all duration-300">
+                ${iconHtml}
+                <div class="min-w-0 flex-1">
+                    <p class="text-xs ${titleClass} leading-tight">${step.title}</p>
+                    ${step.detail ? `<p class="text-[11px] ${detailClass} mt-0.5 leading-snug break-words whitespace-pre-line">${step.detail}</p>` : ''}
+                </div>
+            </div>
+        `;
+    }).join("");
+
+    container.innerHTML = `
+        <div class="p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/20 border border-indigo-200/80 dark:border-indigo-500/20 shadow-sm transition-all duration-300">
+            <div class="flex items-center justify-between mb-3 pb-2.5 border-b border-indigo-100 dark:border-indigo-500/10">
+                <div class="flex items-center gap-2">
+                    <span class="relative flex h-2 w-2">
+                        ${isOngoing ? '<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>' : ''}
+                        <span class="relative inline-flex rounded-full h-2 w-2 ${isOngoing ? 'bg-indigo-500' : 'bg-emerald-500'}"></span>
+                    </span>
+                    <span class="text-[11px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                        <span class="material-symbols-rounded text-sm">troubleshoot</span> Deep Research Mode
+                    </span>
+                </div>
+                <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 px-2 py-0.5 rounded-full bg-indigo-100/60 dark:bg-indigo-900/40">
+                    ${completedCount}/${steps.length} Steps
+                </span>
+            </div>
+            <div class="space-y-3">
+                ${stepsHtml}
+            </div>
+        </div>
+    `;
+}
+
+function finalizeResearchStepper(msgId) {
+    if (!msgId || !activeStreamStepperSteps.length) return;
+    const div = document.getElementById(msgId);
+    if (!div) return;
+
+    const container = div.querySelector(".research-stepper-container");
+    if (!container) return;
+
+    const steps = [...activeStreamStepperSteps];
+    const totalSteps = steps.length;
+
+    const stepsRowsHtml = steps.map((step) => `
+        <div class="flex items-start gap-2.5 py-1.5 border-b border-slate-100 dark:border-white/5 last:border-0">
+            <span class="material-symbols-rounded text-emerald-500 text-sm shrink-0 mt-0.5">check_circle</span>
+            <div class="min-w-0 flex-1">
+                <p class="text-xs font-semibold text-slate-700 dark:text-slate-200">${step.title}</p>
+                ${step.detail ? `<p class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 whitespace-pre-line">${step.detail}</p>` : ''}
+            </div>
+        </div>
+    `).join("");
+
+    container.innerHTML = `
+        <div class="research-accordion-wrapper transition-all duration-300">
+            <div onclick="toggleResearchAccordion(this)" 
+                 class="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-slate-100/90 dark:bg-slate-800/80 border border-slate-200/80 dark:border-white/10 hover:border-indigo-500/30 transition-all cursor-pointer select-none group shadow-sm">
+                <div class="flex items-center gap-2">
+                    <span class="w-5 h-5 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
+                        <span class="material-symbols-rounded text-xs">check</span>
+                    </span>
+                    <span class="text-xs font-bold text-slate-800 dark:text-slate-100">Research Complete</span>
+                    <span class="text-[11px] text-slate-500 dark:text-slate-400 font-medium">• ${totalSteps} multi-hop steps verified</span>
+                </div>
+                <div class="flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 group-hover:underline">
+                    <span class="accordion-label">View Steps</span>
+                    <span class="material-symbols-rounded text-sm transform transition-transform duration-200 accordion-arrow">expand_more</span>
+                </div>
+            </div>
+            <div class="research-accordion-body hidden mt-2 p-3.5 rounded-xl bg-slate-50/90 dark:bg-slate-900/60 border border-slate-200/70 dark:border-white/5 space-y-1">
+                ${stepsRowsHtml}
+            </div>
+        </div>
+    `;
+}
+
+function toggleResearchAccordion(trigger) {
+    const wrapper = trigger.closest(".research-accordion-wrapper");
+    if (!wrapper) return;
+    const body = wrapper.querySelector(".research-accordion-body");
+    const arrow = wrapper.querySelector(".accordion-arrow");
+    const label = wrapper.querySelector(".accordion-label");
+    if (!body) return;
+
+    const isClosed = body.classList.contains("hidden");
+    if (isClosed) {
+        body.classList.remove("hidden");
+        if (arrow) arrow.classList.add("rotate-180");
+        if (label) label.textContent = "Hide Steps";
+    } else {
+        body.classList.add("hidden");
+        if (arrow) arrow.classList.remove("rotate-180");
+        if (label) label.textContent = "View Steps";
+    }
 }
 
 let streamRenderRaf = null;
@@ -1127,6 +2038,7 @@ function renderStreamContent(div, text, isDone) {
             img.className = "rounded-2xl border border-slate-200 dark:border-white/10 shadow-lg my-3 max-h-80 max-w-full object-contain cursor-pointer transition-all duration-200 hover:scale-[1.015] hover:shadow-brand-500/20";
             img.title = "Click to view full size";
             img.onclick = () => openImageModal(img.src, img.alt);
+            img.onerror = () => { img.style.display = 'none'; };
         });
 
         // Show download button with Motion spring animation
@@ -1271,6 +2183,7 @@ function appendMessage(role, text) {
         img.className = "rounded-2xl border border-slate-200 dark:border-white/10 shadow-lg my-3 max-h-80 max-w-full object-contain cursor-pointer transition-all duration-200 hover:scale-[1.015] hover:shadow-brand-500/20";
         img.title = "Click to view full size";
         img.onclick = () => openImageModal(img.src, img.alt);
+        img.onerror = () => { img.style.display = 'none'; };
     });
 
     history.appendChild(div);
@@ -1416,5 +2329,559 @@ async function logout() {
     // logout redirect natively without triggering CORS restrictions.
     window.location.href = `${API_URL}/auth/logout`;
 }
+
+// ==========================================
+// INTERACTIVE KNOWLEDGE GRAPH VIEWER
+// ==========================================
+
+let kgNetwork = null;
+let kgData = null;
+let kgCurrentScope = 'chat'; // 'chat' or 'workspace'
+let kgSelectedNode = null;
+let kgPhysicsEnabled = true;
+let kgVisNodes = null;
+let kgVisEdges = null;
+
+async function updateKnowledgeGraphBadge(conversationId = null) {
+    const badge = document.getElementById("kg-header-badge");
+    if (!badge) return;
+    try {
+        const convId = conversationId || currentConversationId;
+        const url = convId ? `${API_URL}/tools/graph?conversation_id=${convId}` : `${API_URL}/tools/graph`;
+        const res = await fetch(url);
+        const json = await res.json();
+        if (json.status === 200 && json.data && json.data.stats) {
+            const count = json.data.stats.total_edges || 0;
+            if (count > 0) {
+                badge.textContent = count;
+                badge.classList.remove("hidden");
+            } else {
+                badge.classList.add("hidden");
+            }
+        }
+    } catch (e) {
+        // Silently ignore badge fetch errors
+    }
+}
+
+async function openKnowledgeGraphModal() {
+    const modal = document.getElementById("kg-modal");
+    if (!modal) return;
+
+    modal.classList.remove("hidden");
+    requestAnimationFrame(() => {
+        modal.classList.remove("opacity-0");
+    });
+
+    // Default to 'chat' scope if a conversation is active, else 'workspace'
+    if (!currentConversationId && kgCurrentScope === 'chat') {
+        kgCurrentScope = 'workspace';
+    }
+    updateScopeButtonsUI();
+
+    await loadAndRenderGraph();
+}
+
+function closeKnowledgeGraphModal() {
+    const modal = document.getElementById("kg-modal");
+    if (!modal) return;
+
+    closeKgInspector();
+    modal.classList.add("opacity-0");
+    setTimeout(() => {
+        modal.classList.add("hidden");
+    }, 300);
+}
+
+function updateScopeButtonsUI() {
+    const chatBtn = document.getElementById("kg-scope-chat");
+    const wsBtn = document.getElementById("kg-scope-workspace");
+    if (!chatBtn || !wsBtn) return;
+
+    if (kgCurrentScope === 'chat') {
+        chatBtn.className = "px-2.5 py-1 rounded-lg font-semibold text-brand-600 dark:text-white bg-white dark:bg-slate-700 shadow-sm transition-all text-xs";
+        wsBtn.className = "px-2.5 py-1 rounded-lg font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all text-xs";
+    } else {
+        wsBtn.className = "px-2.5 py-1 rounded-lg font-semibold text-brand-600 dark:text-white bg-white dark:bg-slate-700 shadow-sm transition-all text-xs";
+        chatBtn.className = "px-2.5 py-1 rounded-lg font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all text-xs";
+    }
+}
+
+async function switchKnowledgeGraphScope(scope) {
+    if (kgCurrentScope === scope) return;
+    kgCurrentScope = scope;
+    updateScopeButtonsUI();
+    await loadAndRenderGraph();
+}
+
+async function loadAndRenderGraph() {
+    const spinner = document.getElementById("kg-loading-spinner");
+    const emptyState = document.getElementById("kg-empty-state");
+    const statsPill = document.getElementById("kg-stats-pill");
+    const container = document.getElementById("kg-network-canvas");
+
+    if (spinner) spinner.classList.remove("hidden");
+    if (emptyState) emptyState.classList.add("hidden");
+    closeKgInspector();
+
+    try {
+        const convId = (kgCurrentScope === 'chat') ? currentConversationId : null;
+        const url = convId ? `${API_URL}/tools/graph?conversation_id=${convId}` : `${API_URL}/tools/graph`;
+        
+        const response = await fetch(url);
+        const result = await response.json();
+
+        if (result.status !== 200 || !result.data) {
+            throw new Error(result.message || "Failed to load graph data");
+        }
+
+        kgData = result.data;
+        const nodes = kgData.nodes || [];
+        const edges = kgData.edges || [];
+        const stats = kgData.stats || {};
+
+        if (statsPill) {
+            statsPill.textContent = `${nodes.length} Nodes • ${edges.length} Edges`;
+        }
+
+        // Populate Predicate Filter Dropdown
+        const predicateFilter = document.getElementById("kg-predicate-filter");
+        if (predicateFilter) {
+            predicateFilter.innerHTML = '<option value="ALL">All Relationships</option>';
+            if (stats.predicates) {
+                stats.predicates.forEach(pred => {
+                    const opt = document.createElement("option");
+                    opt.value = pred;
+                    opt.textContent = pred;
+                    predicateFilter.appendChild(opt);
+                });
+            }
+            predicateFilter.value = "ALL";
+        }
+
+        if (nodes.length === 0) {
+            if (emptyState) emptyState.classList.remove("hidden");
+            if (kgNetwork) {
+                kgNetwork.destroy();
+                kgNetwork = null;
+            }
+            return;
+        }
+
+        renderVisNetwork(container, nodes, edges);
+
+    } catch (err) {
+        console.error("Error loading knowledge graph:", err);
+        showToast("Failed to fetch knowledge graph data", "error");
+        if (emptyState) emptyState.classList.remove("hidden");
+    } finally {
+        if (spinner) spinner.classList.add("hidden");
+    }
+}
+
+function renderVisNetwork(container, rawNodes, rawEdges) {
+    if (typeof vis === 'undefined') {
+        console.error("vis-network library is not loaded.");
+        return;
+    }
+
+    const isDarkMode = document.documentElement.classList.contains('dark');
+    const labelColor = isDarkMode ? '#e2e8f0' : '#1e293b';
+    const edgeColor = isDarkMode ? '#64748b' : '#94a3b8';
+    const edgeHighlight = '#8b5cf6';
+    const edgeLabelBg = isDarkMode ? '#0f172a' : '#ffffff';
+
+    // Format nodes for Vis.js
+    const formattedNodes = rawNodes.map(n => {
+        let bgColor = n.color || '#6366f1';
+        let borderColor = '#818cf8';
+        if (n.group === 'core') {
+            bgColor = '#6366f1';
+            borderColor = '#a5b4fc';
+        } else if (n.group === 'source') {
+            bgColor = '#3b82f6';
+            borderColor = '#93c5fd';
+        } else if (n.group === 'leaf') {
+            bgColor = '#10b981';
+            borderColor = '#6ee7b7';
+        } else {
+            bgColor = '#8b5cf6';
+            borderColor = '#c4b5fd';
+        }
+
+        return {
+            id: n.id,
+            label: n.label,
+            title: `${n.label} (Degree: ${n.degree})`,
+            value: n.size || 20,
+            color: {
+                background: bgColor,
+                border: borderColor,
+                highlight: {
+                    background: '#a855f7',
+                    border: '#d8b4fe'
+                },
+                hover: {
+                    background: '#7c3aed',
+                    border: '#c4b5fd'
+                }
+            },
+            font: {
+                color: labelColor,
+                size: 13,
+                face: 'Plus Jakarta Sans',
+                strokeWidth: 2,
+                strokeColor: isDarkMode ? '#0f172a' : '#ffffff'
+            },
+            shadow: {
+                enabled: true,
+                color: 'rgba(0, 0, 0, 0.25)',
+                size: 8,
+                x: 0,
+                y: 3
+            },
+            raw: n
+        };
+    });
+
+    // Format edges for Vis.js
+    const formattedEdges = rawEdges.map(e => ({
+        id: e.id,
+        from: e.from,
+        to: e.to,
+        label: e.label,
+        title: `${e.from} → ${e.label} → ${e.to}`,
+        arrows: {
+            to: {
+                enabled: true,
+                scaleFactor: 0.7
+            }
+        },
+        color: {
+            color: edgeColor,
+            highlight: edgeHighlight,
+            hover: '#a855f7',
+            opacity: 0.75
+        },
+        font: {
+            color: isDarkMode ? '#94a3b8' : '#64748b',
+            size: 10,
+            face: 'Plus Jakarta Sans',
+            background: edgeLabelBg,
+            strokeWidth: 0
+        },
+        smooth: {
+            type: 'continuous',
+            roundness: 0.25
+        },
+        raw: e
+    }));
+
+    kgVisNodes = new vis.DataSet(formattedNodes);
+    kgVisEdges = new vis.DataSet(formattedEdges);
+
+    const visData = {
+        nodes: kgVisNodes,
+        edges: kgVisEdges
+    };
+
+    const options = {
+        nodes: {
+            shape: 'dot',
+            scaling: {
+                min: 16,
+                max: 36
+            }
+        },
+        edges: {
+            width: 1.5,
+            selectionWidth: 2.5,
+            hoverWidth: 2.5
+        },
+        physics: {
+            enabled: kgPhysicsEnabled,
+            solver: 'forceAtlas2Based',
+            forceAtlas2Based: {
+                gravitationalConstant: -40,
+                centralGravity: 0.015,
+                springLength: 95,
+                springConstant: 0.08,
+                damping: 0.45,
+                avoidOverlap: 0.5
+            },
+            stabilization: {
+                enabled: true,
+                iterations: 150,
+                updateInterval: 25
+            }
+        },
+        interaction: {
+            hover: true,
+            tooltipDelay: 150,
+            navigationButtons: false,
+            keyboard: false,
+            zoomView: true,
+            dragView: true
+        }
+    };
+
+    if (kgNetwork) {
+        kgNetwork.destroy();
+    }
+
+    kgNetwork = new vis.Network(container, visData, options);
+
+    // After stabilization, automatically pause physics to keep layout stable
+    kgNetwork.once('stabilizationIterationsDone', () => {
+        if (kgNetwork && kgPhysicsEnabled) {
+            kgNetwork.setOptions({ physics: { enabled: false } });
+            kgPhysicsEnabled = false;
+            updatePhysicsButtonUI();
+        }
+    });
+
+    // Handle node click event -> Open Inspector Drawer
+    kgNetwork.on('selectNode', (params) => {
+        if (params.nodes && params.nodes.length > 0) {
+            const nodeId = params.nodes[0];
+            const nodeData = kgVisNodes.get(nodeId);
+            if (nodeData) {
+                openKgNodeInspector(nodeData.raw);
+            }
+        }
+    });
+
+    // Handle edge click event -> Show edge details
+    kgNetwork.on('selectEdge', (params) => {
+        if ((!params.nodes || params.nodes.length === 0) && params.edges && params.edges.length > 0) {
+            const edgeId = params.edges[0];
+            const edgeData = kgVisEdges.get(edgeId);
+            if (edgeData) {
+                openKgEdgeInspector(edgeData.raw);
+            }
+        }
+    });
+
+    // Handle background click -> Close Inspector Drawer
+    kgNetwork.on('deselectNode', () => {
+        closeKgInspector();
+    });
+
+    kgNetwork.on('deselectEdge', () => {
+        closeKgInspector();
+    });
+}
+
+function openKgNodeInspector(node) {
+    const drawer = document.getElementById("kg-inspector-drawer");
+    const content = document.getElementById("kg-inspector-content");
+    if (!drawer || !content || !node) return;
+
+    kgSelectedNode = node;
+
+    // Find all connected edges
+    const incoming = (kgData.edges || []).filter(e => e.to === node.id);
+    const outgoing = (kgData.edges || []).filter(e => e.from === node.id);
+
+    let sourcesHtml = '';
+    if (node.sources && node.sources.length > 0) {
+        sourcesHtml = `
+            <div>
+                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Source Documents</label>
+                <div class="flex flex-wrap gap-1.5">
+                    ${node.sources.map(s => `
+                        <span class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/5 font-mono text-[10px]">
+                            <span class="material-symbols-rounded text-xs text-brand-500">description</span>
+                            ${s}
+                        </span>
+                    `).join('')}
+                </div>
+            </div>
+        `;
+    }
+
+    content.innerHTML = `
+        <div>
+            <div class="flex items-center justify-between mb-1">
+                <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-600 dark:text-brand-400 border border-brand-500/20">${node.group}</span>
+                <span class="text-[11px] font-mono text-slate-500">Degree: ${node.degree}</span>
+            </div>
+            <h3 class="text-base font-bold text-slate-900 dark:text-slate-100 font-display break-words">${node.label}</h3>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 text-center">
+            <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/60 dark:border-white/5">
+                <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 block uppercase">Incoming</span>
+                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${node.in_degree}</span>
+            </div>
+            <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/60 dark:border-white/5">
+                <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 block uppercase">Outgoing</span>
+                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${node.out_degree}</span>
+            </div>
+        </div>
+
+        ${sourcesHtml}
+
+        <div>
+            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1.5">Outgoing Relationships (${outgoing.length})</label>
+            <div class="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                ${outgoing.length > 0 ? outgoing.map(e => `
+                    <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/50 dark:border-white/5 text-[11px]">
+                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${e.predicate}]</span>
+                        <span class="text-slate-700 dark:text-slate-300"> → ${e.to}</span>
+                    </div>
+                `).join('') : '<span class="text-slate-400 italic text-[11px]">No outgoing connections</span>'}
+            </div>
+        </div>
+
+        <div>
+            <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1.5">Incoming Relationships (${incoming.length})</label>
+            <div class="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                ${incoming.length > 0 ? incoming.map(e => `
+                    <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/50 dark:border-white/5 text-[11px]">
+                        <span class="text-slate-700 dark:text-slate-300">${e.from} → </span>
+                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${e.predicate}]</span>
+                    </div>
+                `).join('') : '<span class="text-slate-400 italic text-[11px]">No incoming connections</span>'}
+            </div>
+        </div>
+    `;
+
+    drawer.classList.remove("translate-x-full");
+}
+
+function openKgEdgeInspector(edge) {
+    const drawer = document.getElementById("kg-inspector-drawer");
+    const content = document.getElementById("kg-inspector-content");
+    if (!drawer || !content || !edge) return;
+
+    kgSelectedNode = { id: edge.from, label: edge.from };
+
+    content.innerHTML = `
+        <div>
+            <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20">Relationship</span>
+            <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100 font-display mt-2 break-words">
+                ${edge.from}
+                <span class="text-brand-500 block font-normal text-xs my-1">-- [ ${edge.predicate} ] --></span>
+                ${edge.to}
+            </h3>
+        </div>
+
+        ${edge.source_doc ? `
+            <div>
+                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Source Document</label>
+                <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/5 font-mono text-[11px]">
+                    <span class="material-symbols-rounded text-xs text-brand-500">description</span>
+                    ${edge.source_doc}
+                </span>
+            </div>
+        ` : ''}
+
+        ${edge.snippet ? `
+            <div>
+                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Document Chunk Excerpt</label>
+                <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-white/5 text-[11px] text-slate-600 dark:text-slate-300 font-mono leading-relaxed whitespace-pre-wrap">
+                    ${edge.snippet}
+                </div>
+            </div>
+        ` : ''}
+    `;
+
+    drawer.classList.remove("translate-x-full");
+}
+
+function closeKgInspector() {
+    const drawer = document.getElementById("kg-inspector-drawer");
+    if (drawer) drawer.classList.add("translate-x-full");
+    kgSelectedNode = null;
+}
+
+function filterGraphBySearch(query) {
+    if (!kgNetwork || !kgVisNodes) return;
+    const q = (query || "").trim().toLowerCase();
+    if (!q) {
+        resetGraphCamera();
+        return;
+    }
+
+    const allNodes = kgVisNodes.get();
+    const match = allNodes.find(n => n.label.toLowerCase().includes(q));
+    if (match) {
+        kgNetwork.focus(match.id, {
+            scale: 1.3,
+            animation: { duration: 400, easingFunction: 'easeInOutQuad' }
+        });
+        kgNetwork.selectNodes([match.id]);
+        openKgNodeInspector(match.raw);
+    }
+}
+
+function filterGraphByPredicate(predicate) {
+    if (!kgVisEdges || !kgData) return;
+
+    if (predicate === 'ALL') {
+        kgVisEdges.forEach(e => {
+            kgVisEdges.update({ id: e.id, hidden: false });
+        });
+    } else {
+        kgVisEdges.forEach(e => {
+            const isMatch = (e.raw && e.raw.predicate === predicate);
+            kgVisEdges.update({ id: e.id, hidden: !isMatch });
+        });
+    }
+}
+
+function toggleGraphPhysics() {
+    if (!kgNetwork) return;
+    kgPhysicsEnabled = !kgPhysicsEnabled;
+    kgNetwork.setOptions({ physics: { enabled: kgPhysicsEnabled } });
+    updatePhysicsButtonUI();
+}
+
+function updatePhysicsButtonUI() {
+    const icon = document.getElementById("kg-physics-icon");
+    const btn = document.getElementById("kg-physics-btn");
+    if (!icon || !btn) return;
+
+    if (kgPhysicsEnabled) {
+        icon.textContent = "pause";
+        btn.title = "Pause Layout Physics (Stabilize)";
+    } else {
+        icon.textContent = "play_arrow";
+        btn.title = "Resume Layout Physics";
+    }
+}
+
+function resetGraphCamera() {
+    if (!kgNetwork) return;
+    kgNetwork.fit({
+        animation: {
+            duration: 400,
+            easingFunction: 'easeInOutQuad'
+        }
+    });
+}
+
+function askAgentAboutKgEntity() {
+    if (!kgSelectedNode) return;
+    const entityName = kgSelectedNode.label || kgSelectedNode.id;
+    closeKnowledgeGraphModal();
+
+    const input = document.getElementById("user-input");
+    if (input) {
+        input.value = `Tell me about "${entityName}" and explain its relationships and role based on the ingested documents.`;
+        input.focus();
+    }
+}
+
+// Global escape key listener to close KG modal
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+        const modal = document.getElementById("kg-modal");
+        if (modal && !modal.classList.contains("hidden")) {
+            closeKnowledgeGraphModal();
+        }
+    }
+});
 
 

@@ -13,9 +13,8 @@ def get_loader_for_file(file_path: str):
     )
     if ext == ".pdf": return PyPDFLoader(file_path)
     elif ext == ".docx": return Docx2txtLoader(file_path)
-    elif ext == ".txt": return TextLoader(file_path, encoding="utf-8")
+    elif ext in [".txt", ".md"]: return TextLoader(file_path, encoding="utf-8")
     elif ext == ".csv": return CSVLoader(file_path)
-    elif ext == ".md": return UnstructuredMarkdownLoader(file_path)
     elif ext in [".xlsx", ".xls"]: return UnstructuredExcelLoader(file_path, mode="elements")
     elif ext == ".pptx": return UnstructuredPowerPointLoader(file_path, mode="elements")
     else: raise ValueError(f"Unsupported file type: {ext}")
@@ -106,6 +105,7 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
     from backend.services.multimodal.image_processor import caption_image_with_vision
     import tempfile
     import concurrent.futures
+    import uuid
     
     doc_chunks = []
     try:
@@ -114,6 +114,7 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
         temp_dir = tempfile.gettempdir()
         
         extracted_image_tasks = []
+        seen_xrefs = set()
         image_count = 0
         
         for page_num in range(len(doc)):
@@ -122,11 +123,24 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
             
             for img_idx, img_info in enumerate(image_list):
                 xref = img_info[0]
+                # Avoid processing the same image object (e.g. repeated logo/header) multiple times
+                if xref in seen_xrefs:
+                    continue
+                seen_xrefs.add(xref)
+
                 base_image = doc.extract_image(xref)
+                # Skip tiny icons, bullets, or decorative spacers (< 50x50 px)
+                width = base_image.get("width", 0)
+                height = base_image.get("height", 0)
+                if width < 50 or height < 50:
+                    continue
+
                 image_bytes = base_image["image"]
                 image_ext = base_image["ext"]
                 
-                temp_image_path = os.path.join(temp_dir, f"extracted_pdf_img_{xref}.{image_ext}")
+                # Use a unique UUID to prevent file name collisions and worker deletion race conditions
+                unique_suffix = uuid.uuid4().hex[:8]
+                temp_image_path = os.path.join(temp_dir, f"extracted_pdf_img_{unique_suffix}_{xref}.{image_ext}")
                 with open(temp_image_path, "wb") as f:
                     f.write(image_bytes)
                 
@@ -162,7 +176,10 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
                 return None
             finally:
                 if os.path.exists(img_path):
-                    os.remove(img_path)
+                    try:
+                        os.remove(img_path)
+                    except OSError:
+                        pass
 
         if extracted_image_tasks:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(extracted_image_tasks))) as executor:
@@ -174,9 +191,23 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
         
     return doc_chunks
 
-async def process_document(file_path: str, workspace_id: int, conversation_id: int = None) -> int:
+from backend.services.progress_manager import progress_manager
+from backend.services.deduplication import compute_file_sha256
+
+async def process_document(file_path: str, workspace_id: int, conversation_id: int = None, task_id: int = None) -> int:
     ext = os.path.splitext(file_path)[1].lower()
+    filename = os.path.basename(file_path)
+    file_hash = compute_file_sha256(file_path) if os.path.exists(file_path) else None
     from langchain_core.documents import Document
+    
+    if task_id:
+        await progress_manager.publish(
+            task_id, 
+            stage="EXTRACTING", 
+            progress=20, 
+            message=f"Extracting content from {filename}...", 
+            status="PROCESSING"
+        )
     
     # 1. Multimodal File Ingestion Routing
     if ext in [".jpg", ".jpeg", ".png", ".webp"]:
@@ -212,6 +243,14 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
         if ext == ".pdf":
             try:
                 print("Running PDF image extraction pass...")
+                if task_id:
+                    await progress_manager.publish(
+                        task_id, 
+                        stage="EXTRACTING", 
+                        progress=35, 
+                        message="Processing PDF diagrams and visual elements...", 
+                        status="PROCESSING"
+                    )
                 visual_splits = await asyncio.to_thread(extract_and_caption_pdf_images, file_path)
                 if visual_splits:
                     print(f"Adding {len(visual_splits)} visual chunks to PDF document splits")
@@ -219,16 +258,44 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
             except Exception as e:
                 print(f"Error extracting visual chunks from PDF: {e}")
     
-    # Inject conversation_id into all splits
-    if conversation_id is not None:
-        for split in splits:
+    if task_id:
+        await progress_manager.publish(
+            task_id, 
+            stage="CHUNKING", 
+            progress=45, 
+            message=f"Created {len(splits)} semantic chunks", 
+            status="PROCESSING",
+            chunk_count=len(splits)
+        )
+
+    # Inject conversation_id and content_hash into all splits
+    for split in splits:
+        if conversation_id is not None:
             split.metadata["conversation_id"] = conversation_id
+        if file_hash:
+            split.metadata["content_hash"] = file_hash
 
     # 3. Store in Postgres
+    if task_id:
+        await progress_manager.publish(
+            task_id, 
+            stage="STORING_DOCS", 
+            progress=60, 
+            message=f"Indexing {len(splits)} chunks in full-text search", 
+            status="PROCESSING"
+        )
     inserted_ids = await add_documents(splits, workspace_id)
     print(f"Added {len(splits)} chunks to local Postgres documents table")
     
     # 4. Store in Chroma Vector Store
+    if task_id:
+        await progress_manager.publish(
+            task_id, 
+            stage="VECTORIZING", 
+            progress=80, 
+            message="Generating vector embeddings in ChromaDB...", 
+            status="PROCESSING"
+        )
     try:
         from backend.database.vector_db import add_documents_to_vector_store
         await asyncio.to_thread(add_documents_to_vector_store, splits, workspace_id)
@@ -238,6 +305,14 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
         
     # 5. Extract and Store Knowledge Graph triplets (GraphRAG)
     if conversation_id is not None:
+        if task_id:
+            await progress_manager.publish(
+                task_id, 
+                stage="GRAPH_RAG", 
+                progress=92, 
+                message="Extracting Knowledge Graph relationships...", 
+                status="PROCESSING"
+            )
         print("Extracting knowledge graph triplets in parallel...")
         # Process key chunks to stay well within model rate limits
         target_splits = splits[:4]
@@ -253,7 +328,6 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
         await asyncio.gather(*(process_triplets_for_chunk(i, s) for i, s in enumerate(target_splits)))
         print(f"Graph extraction completed.")
 
-    
     return len(splits)
 
 async def reset_database(workspace_id: int):
@@ -290,9 +364,32 @@ async def process_document_background(task_id: int, file_path: str, workspace_id
     from backend.database.database import update_document_task_status
     try:
         await update_document_task_status(task_id, status="PROCESSING")
-        num_chunks = await process_document(file_path, workspace_id, conversation_id=conversation_id)
+        await progress_manager.publish(
+            task_id, 
+            stage="QUEUED", 
+            progress=5, 
+            message="Task started in background worker...", 
+            status="PROCESSING"
+        )
+        num_chunks = await process_document(file_path, workspace_id, conversation_id=conversation_id, task_id=task_id)
         await update_document_task_status(task_id, status="COMPLETED", chunks_processed=num_chunks)
+        await progress_manager.publish(
+            task_id, 
+            stage="COMPLETED", 
+            progress=100, 
+            message=f"Successfully indexed {num_chunks} chunks", 
+            status="COMPLETED",
+            chunks_processed=num_chunks
+        )
         print(f"Background task {task_id} completed successfully with {num_chunks} chunks.")
     except Exception as e:
         print(f"Background task {task_id} failed: {e}")
         await update_document_task_status(task_id, status="FAILED", error_message=str(e))
+        await progress_manager.publish(
+            task_id, 
+            stage="FAILED", 
+            progress=100, 
+            message=f"Ingestion failed: {str(e)}", 
+            status="FAILED",
+            error_message=str(e)
+        )

@@ -84,9 +84,14 @@ class HybridRetriever(BaseRetriever):
         fused_docs = reciprocal_rank_fusion(vector_docs, keyword_docs, top_n=self.k)
 
         # 4. Inject Knowledge Graph context (GraphRAG)
-        if self.conversation_id is not None:
+        if self.conversation_id or self.workspace_id:
             try:
-                triplets = await search_knowledge_graph(query, conversation_id=self.conversation_id, limit=10)
+                triplets = await search_knowledge_graph(
+                    query, 
+                    conversation_id=self.conversation_id, 
+                    workspace_id=self.workspace_id, 
+                    limit=10
+                )
                 if triplets:
                     kg_content = "Knowledge Graph Context (Extracted Relationships):\n" + "\n".join(f"- {t}" for t in triplets)
                     kg_doc = Document(

@@ -1,20 +1,34 @@
 import os
 import shutil
 import time
+import json
 import logging
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Path, Depends, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from typing import Optional
 from backend.config.settings import settings
-from backend.schemas.api_models import PasteRequest, StandardResponse
+from backend.schemas.api_models import (
+    PasteRequest,
+    UrlIngestRequest,
+    YouTubeIngestRequest,
+    GitHubIngestRequest,
+    StandardResponse
+)
 from backend.utils.responses import success_response
 from backend.services.ingestion import process_document, process_document_background, reset_database
+from backend.services.progress_manager import progress_manager
+from backend.services.deduplication import compute_file_sha256, compute_url_sha256, compute_text_sha256
+from backend.services.extractors.web_extractor import extract_web_article
+from backend.services.extractors.youtube_extractor import extract_youtube_transcript
+from backend.services.extractors.github_extractor import extract_github_repo_docs
 from backend.utils.dependencies import get_current_user
 from backend.database.database import (
     verify_conversation_owner,
     delete_document_chunks,
     get_files_for_workspace,
     create_document_task,
-    get_document_task
+    get_document_task,
+    check_content_duplicate
 )
 
 logger = logging.getLogger(__name__)
@@ -112,6 +126,29 @@ async def upload_file(
                    f"{MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
         )
 
+    # Content Deduplication Pre-Check (SHA-256)
+    file_hash = compute_file_sha256(file_path)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=file_hash,
+        filename=file.filename,
+        conversation_id=conversation_id
+    )
+    if duplicate:
+        # Reclaim temporary disk storage
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        logger.info(f"Duplicate file detected: '{file.filename}' matches existing '{duplicate['filename']}'. Short-circuiting.")
+        return success_response(
+            message=f"'{file.filename}' is already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
+
     try:
         task_id = await create_document_task(workspace_id, file.filename, conversation_id=conversation_id)
         background_tasks.add_task(
@@ -152,6 +189,25 @@ async def paste_content(
     if not request.text.strip():
         raise HTTPException(status_code=400, detail="Content cannot be empty")
 
+    # Content Deduplication Pre-Check (SHA-256 on normalized text)
+    text_hash = compute_text_sha256(request.text)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=text_hash,
+        conversation_id=request.conversation_id
+    )
+    if duplicate:
+        logger.info(f"Duplicate pasted content detected. Reusing existing '{duplicate['filename']}'.")
+        return success_response(
+            message="Pasted content already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
+
     timestamp = int(time.time())
     base_name = request.filename if request.filename else "pasted_content"
     clean_filename = f"{base_name}_{timestamp}.txt"
@@ -183,6 +239,171 @@ async def paste_content(
             os.remove(file_path)
         raise HTTPException(status_code=500, detail=str(e))
 
+@router.post("/url", response_model=StandardResponse)
+async def ingest_url(
+    request: UrlIngestRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user)
+):
+    """Scrapes a public web article or documentation page and enqueues it for indexing."""
+    workspace_id = get_workspace_id(current_user)
+    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+
+    # Content Deduplication Pre-Check (Canonical URL Hash)
+    canonical_url, url_hash = compute_url_sha256(request.url)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=url_hash,
+        canonical_url=canonical_url,
+        conversation_id=request.conversation_id
+    )
+    if duplicate:
+        logger.info(f"Duplicate web article detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
+        return success_response(
+            message="Web article already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
+
+    clean_filename, file_path = await extract_web_article(request.url)
+    try:
+        task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
+        background_tasks.add_task(
+            process_document_background,
+            task_id,
+            file_path,
+            workspace_id,
+            request.conversation_id
+        )
+        return success_response(
+            message="Web article scraped and queued for indexing",
+            data={
+                "task_id": task_id,
+                "filename": clean_filename,
+                "status": "PENDING"
+            }
+        )
+    except Exception as e:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        logger.exception("Failed to enqueue web article %s", clean_filename)
+        raise HTTPException(status_code=500, detail="Failed to enqueue web article for processing.")
+
+@router.post("/youtube", response_model=StandardResponse)
+async def ingest_youtube(
+    request: YouTubeIngestRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user)
+):
+    """Extracts transcript from a YouTube video and enqueues it for indexing."""
+    workspace_id = get_workspace_id(current_user)
+    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+
+    # Content Deduplication Pre-Check (Canonical YouTube URL Hash)
+    canonical_url, url_hash = compute_url_sha256(request.url)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=url_hash,
+        canonical_url=canonical_url,
+        conversation_id=request.conversation_id
+    )
+    if duplicate:
+        logger.info(f"Duplicate YouTube video detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
+        return success_response(
+            message="YouTube transcript already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
+
+    clean_filename, file_path = await extract_youtube_transcript(request.url)
+    try:
+        task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
+        background_tasks.add_task(
+            process_document_background,
+            task_id,
+            file_path,
+            workspace_id,
+            request.conversation_id
+        )
+        return success_response(
+            message="YouTube transcript extracted and queued for indexing",
+            data={
+                "task_id": task_id,
+                "filename": clean_filename,
+                "status": "PENDING"
+            }
+        )
+    except Exception as e:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        logger.exception("Failed to enqueue YouTube transcript %s", clean_filename)
+        raise HTTPException(status_code=500, detail="Failed to enqueue YouTube transcript for processing.")
+
+@router.post("/github", response_model=StandardResponse)
+async def ingest_github(
+    request: GitHubIngestRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user)
+):
+    """Ingests documentation, README, and tree structure from a public GitHub repository."""
+    workspace_id = get_workspace_id(current_user)
+    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+
+    # Content Deduplication Pre-Check (Canonical GitHub URL Hash)
+    canonical_url, url_hash = compute_url_sha256(request.url)
+    duplicate = await check_content_duplicate(
+        workspace_id=workspace_id,
+        content_hash=url_hash,
+        canonical_url=canonical_url,
+        conversation_id=request.conversation_id
+    )
+    if duplicate:
+        logger.info(f"Duplicate GitHub repository detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
+        return success_response(
+            message="GitHub repository already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            data={
+                "already_indexed": True,
+                "filename": duplicate["filename"],
+                "chunks_processed": duplicate["chunks_count"],
+                "status": "COMPLETED"
+            }
+        )
+
+    clean_filename, file_path = await extract_github_repo_docs(request.url)
+    try:
+        task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
+        background_tasks.add_task(
+            process_document_background,
+            task_id,
+            file_path,
+            workspace_id,
+            request.conversation_id
+        )
+        return success_response(
+            message="GitHub repository documentation queued for indexing",
+            data={
+                "task_id": task_id,
+                "filename": clean_filename,
+                "status": "PENDING"
+            }
+        )
+    except Exception as e:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        logger.exception("Failed to enqueue GitHub repository %s", clean_filename)
+        raise HTTPException(status_code=500, detail="Failed to enqueue GitHub repository for processing.")
+
 @router.get("/status/{task_id}", response_model=StandardResponse)
 async def get_task_status(task_id: int, current_user: dict = Depends(get_current_user)):
     """
@@ -196,6 +417,50 @@ async def get_task_status(task_id: int, current_user: dict = Depends(get_current
     return success_response(
         message=f"Task is {task['status']}",
         data=task
+    )
+
+@router.get("/stream/{task_id}")
+async def stream_task_progress(task_id: int, current_user: dict = Depends(get_current_user)):
+    """
+    Streams live ingestion progress events for a background task using Server-Sent Events (SSE).
+    Provides instant, zero-latency feedback on extraction, chunking, embedding, and GraphRAG.
+    """
+    workspace_id = get_workspace_id(current_user)
+    task = await get_document_task(task_id, workspace_id=workspace_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    async def sse_event_generator():
+        # If task is already completed or failed in database, emit terminal event immediately
+        if task["status"] in ("COMPLETED", "FAILED"):
+            payload = {
+                "task_id": task_id,
+                "stage": task["status"],
+                "progress": 100 if task["status"] == "COMPLETED" else 0,
+                "message": f"Task {task['status'].lower()}",
+                "status": task["status"],
+                "chunks_processed": task.get("chunks_processed", 0),
+                "error_message": task.get("error_message")
+            }
+            yield f"event: {task['status'].lower()}\ndata: {json.dumps(payload)}\n\n"
+            return
+
+        async for event in progress_manager.subscribe(task_id):
+            if event.get("stage") == "HEARTBEAT":
+                yield ": keepalive\n\n"
+                continue
+
+            event_type = "complete" if event.get("status") == "COMPLETED" else ("error" if event.get("status") == "FAILED" else "progress")
+            yield f"event: {event_type}\ndata: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(
+        sse_event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
     )
 
 

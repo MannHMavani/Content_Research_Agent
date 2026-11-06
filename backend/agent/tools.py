@@ -21,7 +21,7 @@ summarize_prompt = PromptTemplate.from_template(
     4. You MUST cite the page numbers or media timestamps/frames for every fact (e.g., "Fact... (Page 3)", "Fact... (Video at 01:20)").
     5. CRITICAL Citing Guidelines for Media:
        - Audio/Video Playback: If citing a specific timestamp (e.g. 01:20), you MUST format it as: `[Play segment](media://filename#t=80)` where the filename is the raw audio/video filename (e.g. sample.mp4) and t is the start time in total seconds (e.g. 01:20 = 80).
-       - Keyframe/Image display: If the context provides a Keyframe URL (e.g. /storage/extracted_frames/frame_001.jpg), you MUST embed it directly using standard markdown image format: `![Keyframe](/storage/extracted_frames/frame_001.jpg)`.
+       - Keyframe/Image display: ONLY embed an image if the context explicitly provides an exact "Frame Image URL: /storage/...". Use the exact URL from context: `![Keyframe](<exact_url>)`. NEVER invent or use placeholder filenames like frame_001.jpg.
     6. CRITICAL MEDIA HANDLING: The 'Context' contains text descriptions/captions of images, videos, and audio. Treat these descriptions AS IF you are looking directly at the media. DO NOT tell the user you cannot see/view the image or media. Always answer based on the provided descriptions.
     7. CRITICAL: The output must be in valid Markdown format (use bullet points, bold headers, tables, etc.).
     
@@ -53,7 +53,7 @@ qa_prompt = PromptTemplate.from_template(
     - Include exact quotes, page numbers, or precise media timestamps when referencing facts.
     - CRITICAL Citing Guidelines for Media:
        - Audio/Video Playback: If citing a specific timestamp (e.g. 01:20), you MUST format it as: `[Play segment](media://filename#t=80)` where the filename is the raw media filename and t is the start time in total seconds.
-       - Keyframe/Image display: If the context provides an image path or keyframe, embed it directly using standard markdown image format: `![Keyframe](/storage/extracted_frames/frame_001.jpg)`.
+       - Keyframe/Image display: ONLY embed an image if the context explicitly provides an exact "Frame Image URL: /storage/...". Use the exact URL from context: `![Keyframe](<exact_url>)`. NEVER invent placeholder filenames like frame_001.jpg.
     - CRITICAL MEDIA HANDLING: The 'Context' contains text descriptions of images/media. Treat these descriptions AS IF you are looking directly at the media. DO NOT tell the user you cannot see/view the image.
     - Format your response in clean Markdown (use bold for key terms, lists where appropriate).
     """
@@ -77,7 +77,7 @@ compare_prompt = PromptTemplate.from_template(
     - Compare the documents based on the User Request.
     - If the user asks for specific fields, focus only on those.
     - For audio/video files, cite specific segments or timestamps using: `[Play segment](media://filename#t=seconds)` (e.g. `[Play at 01:10](media://video.mp4#t=70)`).
-    - If keyframe/image URLs are present, embed them using: `![Keyframe](/storage/extracted_frames/frame_001.jpg)`.
+    - ONLY embed a keyframe image if the context explicitly provides an exact "Frame Image URL: /storage/...". Use that exact URL: `![Keyframe](<exact_url>)`. NEVER invent placeholder filenames like frame_001.jpg.
     - CRITICAL MEDIA HANDLING: The 'Context' contains text descriptions of images/media. Treat these descriptions AS IF you are looking directly at the media. DO NOT tell the user you cannot see/view the image.
     - CRITICAL: Output the result as a Markdown Table.
     - TABLE FORMATTING RULES (STRICT):
@@ -129,7 +129,7 @@ insight_prompt = PromptTemplate.from_template(
     
     Instructions:
     1. Analyze the context (which includes documents, audio/video transcripts, and image descriptions) to provide insights.
-    2. Cite precise times/pages and embed visual frame images (`![Keyframe](/storage/extracted_frames/frame_001.jpg)`) if directly relevant to the insights.
+    2. Cite precise times/pages. ONLY embed a visual frame image if the context explicitly provides an exact "Frame Image URL: /storage/...". Use that exact URL: `![Keyframe](<exact_url>)`. NEVER invent placeholder filenames like frame_001.jpg.
     3. CRITICAL MEDIA HANDLING: Treat text descriptions and captions of images/media AS IF you are looking directly at the media. DO NOT tell the user you cannot see/view the image.
     4. CRITICAL: Strictly follow the length constraints in the User Request (e.g., if asked for "2 lines", give exactly 2 lines).
     5. CRITICAL: If the user mentions a specific file name, IGNORE context from all other files.
@@ -144,3 +144,53 @@ insight_prompt = PromptTemplate.from_template(
     """
 )
 insight_chain = insight_prompt | llm | StrOutputParser()
+
+# --- 6. Deep Research Mode Prompt & Chain ---
+deep_research_prompt = PromptTemplate.from_template(
+    """You are a Principal Research Analyst and Strategic Advisor.
+    Your task is to conduct an authoritative, multi-hop deep research investigation and synthesize an executive-grade briefing report.
+
+    Chat History:
+    {chat_history}
+
+    Core Research Query:
+    {question}
+
+    Investigated Dimensions & Sub-Questions:
+    {sub_questions}
+
+    Consolidated Multi-Source Evidence (Workspace Files, Knowledge Graph, and Web Intelligence):
+    {context}
+
+    Report Structure & Guidelines:
+    1. **Executive Summary & Definitive Verdict**:
+       - Provide a crisp, high-level synthesis addressing the core research question directly.
+       - Highlight the central finding, core tradeoffs, and primary strategic takeaway.
+
+    2. **In-Depth Analysis & Key Drivers**:
+       - Deconstruct findings across the investigated dimensions and sub-questions.
+       - Explicitly integrate internal workspace facts alongside external industry benchmarks.
+       - Highlight nuances, tensions, or conflicting claims between internal documentation and external standards.
+
+    3. **Comparative Analysis / Trade-Off Matrix**:
+       - Provide a well-structured, responsive Markdown comparison table evaluating alternatives, architectures, or scenarios.
+       - Table rules:
+         • Keep cell content balanced, concise, and legible.
+         • Use consistent bullet points (`• `) across all multi-item cells.
+         • Separate bulleted items in a cell cleanly with a single `<br>• ` without empty lines or double `<br>` tags.
+         • Use standard ASCII characters.
+
+    4. **Source Evidence & Verification**:
+       - Conclude with an organized summary of cited sources.
+       - Explicitly cite workspace documents (`[Document: filename (Page X)]` or `[Video/Audio: filename at MM:SS]`).
+       - If any keyframe URL is present in the context, render it: `![Keyframe](<exact_url>)`. NEVER make up URLs.
+       - Format Knowledge Graph relationships as `(KG: Subject → Object)`.
+       - For external web citations, format as markdown links: `[Source: Title](url)`.
+
+    5. **Strategic Recommendations & Next Steps**:
+       - Deliver prioritized, concrete recommendations with actionable steps and risk mitigations.
+
+    Format the entire report in clean, professional GitHub-flavored Markdown.
+    """
+)
+deep_research_chain = deep_research_prompt | llm | StrOutputParser()
