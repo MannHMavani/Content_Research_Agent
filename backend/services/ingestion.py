@@ -192,10 +192,12 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
     return doc_chunks
 
 from backend.services.progress_manager import progress_manager
+from backend.services.deduplication import compute_file_sha256
 
 async def process_document(file_path: str, workspace_id: int, conversation_id: int = None, task_id: int = None) -> int:
     ext = os.path.splitext(file_path)[1].lower()
     filename = os.path.basename(file_path)
+    file_hash = compute_file_sha256(file_path) if os.path.exists(file_path) else None
     from langchain_core.documents import Document
     
     if task_id:
@@ -266,10 +268,12 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
             chunk_count=len(splits)
         )
 
-    # Inject conversation_id into all splits
-    if conversation_id is not None:
-        for split in splits:
+    # Inject conversation_id and content_hash into all splits
+    for split in splits:
+        if conversation_id is not None:
             split.metadata["conversation_id"] = conversation_id
+        if file_hash:
+            split.metadata["content_hash"] = file_hash
 
     # 3. Store in Postgres
     if task_id:
