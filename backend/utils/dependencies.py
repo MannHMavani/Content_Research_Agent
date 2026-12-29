@@ -1,11 +1,10 @@
-from fastapi import Request, HTTPException, Depends, WebSocket, status
+from fastapi import Request, HTTPException, WebSocket, WebSocketException, status
 import jwt
 from backend.config.settings import settings
 
 def get_current_user(request: Request):
     """
-    Dependency to verify the JWT session token in the HttpOnly cookie, Authorization header,
-    or token query parameter (for Server-Sent Events EventSource).
+    Dependency to verify the JWT session token in the HttpOnly cookie or Authorization header.
     Extracts the user payload if valid, otherwise raises a 401 Unauthorized error.
     """
     token = request.cookies.get("session_token")
@@ -13,8 +12,6 @@ def get_current_user(request: Request):
         auth_header = request.headers.get("Authorization")
         if auth_header and auth_header.startswith("Bearer "):
             token = auth_header.split(" ")[1]
-    if not token:
-        token = request.query_params.get("token")
 
     if not token:
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -33,13 +30,22 @@ def get_current_user_ws(websocket: WebSocket):
     """
     token = websocket.cookies.get("session_token")
     if not token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+        raise WebSocketException(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Authentication required",
+        )
     
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=["HS256"])
         return payload
     except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has expired. Please log in again.")
+        raise WebSocketException(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Session has expired. Please log in again.",
+        )
     except jwt.InvalidTokenError:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session token.")
+        raise WebSocketException(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Invalid session token.",
+        )
 

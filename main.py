@@ -43,19 +43,12 @@ This script bootstraps the FastAPI application, configuring:
 app = FastAPI(title=settings.PROJECT_NAME, version=settings.VERSION)
 
 # --- CORS Configuration ---
-"""
-Cross-Origin Resource Sharing (CORS) Middleware.
-
-Currently configured to allow ALL origins ("*").
-In a production environment, you should restrict `allow_origins` to the specific 
-domains where your frontend is hosted (e.g., ["https://myapp.com"]).
-"""
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # --- Router Registration ---

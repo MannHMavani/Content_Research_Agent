@@ -9,6 +9,20 @@ logger = logging.getLogger(__name__)
 # Insecure default sentinel — deliberately recognisable so the startup guard
 # below catches it immediately if JWT_SECRET_KEY was not set in .env.
 _INSECURE_JWT_DEFAULT = "change_me_to_a_secure_random_string_in_production"
+_DEFAULT_ALLOWED_ORIGINS = ["http://localhost:8000", "http://127.0.0.1:8000"]
+
+
+def _parse_allowed_origins(raw: str | None) -> list[str]:
+    if raw is None or not raw.strip():
+        return list(_DEFAULT_ALLOWED_ORIGINS)
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins if origins else list(_DEFAULT_ALLOWED_ORIGINS)
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 class Settings:
@@ -32,6 +46,9 @@ class Settings:
         WORKOS_API_KEY (str): WorkOS API Key
         WORKOS_REDIRECT_URI (str): OAuth Callback URI
         JWT_SECRET_KEY (str): Secret for signing session JWTs — MUST be set in .env
+        ENV (str): Deployment environment name (e.g., development, production)
+        ALLOWED_ORIGINS (list[str]): Explicit CORS allowlist of frontend origins
+        COOKIE_SECURE (bool): Whether auth cookies require HTTPS transport
     """
     PROJECT_NAME: str = "Content Research Agent"
     VERSION: str = "1.0.0"
@@ -48,9 +65,23 @@ class Settings:
     WORKOS_CLIENT_ID: str = os.getenv("WORKOS_CLIENT_ID", "")
     WORKOS_API_KEY: str = os.getenv("WORKOS_API_KEY", "")
     WORKOS_REDIRECT_URI: str = os.getenv("WORKOS_REDIRECT_URI", "http://localhost:8000/auth/callback")
+    ENV: str
+    ALLOWED_ORIGINS: list[str]
+    COOKIE_SECURE: bool
 
     # Read from environment only — no insecure default is accepted at runtime.
     JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", _INSECURE_JWT_DEFAULT)
+
+    def __init__(self):
+        self.ENV = os.getenv("ENV", "development").strip().lower()
+        self.WORKOS_REDIRECT_URI = os.getenv(
+            "WORKOS_REDIRECT_URI", "http://localhost:8000/auth/callback"
+        )
+        self.ALLOWED_ORIGINS = _parse_allowed_origins(os.getenv("ALLOWED_ORIGINS"))
+        self.COOKIE_SECURE = _parse_bool(
+            os.getenv("COOKIE_SECURE"),
+            default=self.WORKOS_REDIRECT_URI.lower().startswith("https://"),
+        )
 
     def init_dirs(self):
         """
@@ -84,6 +115,11 @@ class Settings:
             raise RuntimeError(
                 "FATAL: JWT_SECRET_KEY is too short (minimum 32 characters required).\n"
                 "Generate a secure key with:  openssl rand -hex 32"
+            )
+        if "*" in self.ALLOWED_ORIGINS:
+            raise RuntimeError(
+                "FATAL: ALLOWED_ORIGINS cannot contain '*' when allow_credentials=True.\n"
+                "Configure explicit comma-separated origins in ALLOWED_ORIGINS."
             )
 
 
