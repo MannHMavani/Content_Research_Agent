@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 import json
@@ -35,7 +36,8 @@ from backend.database.database import (
     is_storage_path_referenced_by_other_workspace,
     create_document_task,
     get_document_task,
-    check_content_duplicate
+    check_content_duplicate,
+    link_document_to_conversation,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,6 +93,27 @@ def _cleanup_uploaded_file(file_path: str, workspace_id: int) -> None:
             os.rmdir(slot_dir)
     except (ValueError, OSError):
         pass
+
+
+async def _link_duplicate_if_needed(
+    workspace_id: int,
+    conversation_id: Optional[int],
+    duplicate: dict,
+    *,
+    content_hash: str | None = None,
+    canonical_url: str | None = None,
+    filename: str | None = None,
+) -> None:
+    """Link a reused workspace duplicate to the active conversation when one is specified."""
+    if not duplicate or not conversation_id:
+        return
+    await link_document_to_conversation(
+        workspace_id=workspace_id,
+        content_hash=content_hash,
+        canonical_url=canonical_url,
+        filename=filename,
+        target_conversation_id=conversation_id,
+    )
 
 
 def _validate_upload(file: UploadFile, safe_filename: str | None = None) -> None:
@@ -168,29 +191,36 @@ async def upload_file(
         logger.exception("Failed to write uploaded file for workspace %s", workspace_id)
         raise HTTPException(status_code=500, detail="Failed to store uploaded file.")
 
-    # Content Deduplication Pre-Check (SHA-256)
-    file_hash = compute_file_sha256(file_path)
-    duplicate = await check_content_duplicate(
-        workspace_id=workspace_id,
-        content_hash=file_hash,
-        filename=safe_filename,
-        conversation_id=conversation_id
-    )
-    if duplicate:
-        # Reclaim temporary disk storage
-        _cleanup_uploaded_file(file_path, workspace_id)
-        logger.info("Duplicate file detected: '%s' matches existing '%s'. Short-circuiting.", safe_filename, duplicate["filename"])
-        return success_response(
-            message=f"'{safe_filename}' is already indexed in this workspace — reused existing embeddings (0 tokens used).",
-            data={
-                "already_indexed": True,
-                "filename": duplicate["filename"],
-                "chunks_processed": duplicate["chunks_count"],
-                "status": "COMPLETED"
-            }
-        )
-
+    # Content Deduplication Pre-Check (SHA-256) and task enqueue inside cleanup guard
     try:
+        file_hash = await asyncio.to_thread(compute_file_sha256, file_path)
+        duplicate = await check_content_duplicate(
+            workspace_id=workspace_id,
+            content_hash=file_hash,
+            filename=safe_filename,
+            conversation_id=conversation_id
+        )
+        if duplicate:
+            await _link_duplicate_if_needed(
+                workspace_id,
+                conversation_id,
+                duplicate,
+                content_hash=file_hash,
+                filename=safe_filename,
+            )
+            # Reclaim temporary disk storage
+            _cleanup_uploaded_file(file_path, workspace_id)
+            logger.info("Duplicate file detected: '%s' matches existing '%s'. Short-circuiting.", safe_filename, duplicate["filename"])
+            return success_response(
+                message=f"'{safe_filename}' is already indexed in this workspace — reused existing embeddings (0 tokens used).",
+                data={
+                    "already_indexed": True,
+                    "filename": duplicate["filename"],
+                    "chunks_processed": duplicate["chunks_count"],
+                    "status": "COMPLETED"
+                }
+            )
+
         task_id = await create_document_task(workspace_id, safe_filename, conversation_id=conversation_id)
         background_tasks.add_task(
             process_document_background,
@@ -208,6 +238,9 @@ async def upload_file(
                 "status": "PENDING"
             }
         )
+    except HTTPException:
+        _cleanup_uploaded_file(file_path, workspace_id)
+        raise
     except Exception:
         _cleanup_uploaded_file(file_path, workspace_id)
         logger.exception("Failed to enqueue upload task for %s", safe_filename)
@@ -237,6 +270,12 @@ async def paste_content(
         conversation_id=request.conversation_id
     )
     if duplicate:
+        await _link_duplicate_if_needed(
+            workspace_id,
+            request.conversation_id,
+            duplicate,
+            content_hash=text_hash,
+        )
         logger.info(f"Duplicate pasted content detected. Reusing existing '{duplicate['filename']}'.")
         return success_response(
             message="Pasted content already indexed in this workspace — reused existing embeddings (0 tokens used).",
@@ -297,6 +336,13 @@ async def ingest_url(
         conversation_id=request.conversation_id
     )
     if duplicate:
+        await _link_duplicate_if_needed(
+            workspace_id,
+            request.conversation_id,
+            duplicate,
+            content_hash=url_hash,
+            canonical_url=canonical_url,
+        )
         logger.info(f"Duplicate web article detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
         return success_response(
             message="Web article already indexed in this workspace — reused existing embeddings (0 tokens used).",
@@ -352,6 +398,13 @@ async def ingest_youtube(
         conversation_id=request.conversation_id
     )
     if duplicate:
+        await _link_duplicate_if_needed(
+            workspace_id,
+            request.conversation_id,
+            duplicate,
+            content_hash=url_hash,
+            canonical_url=canonical_url,
+        )
         logger.info(f"Duplicate YouTube video detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
         return success_response(
             message="YouTube transcript already indexed in this workspace — reused existing embeddings (0 tokens used).",
@@ -407,6 +460,13 @@ async def ingest_github(
         conversation_id=request.conversation_id
     )
     if duplicate:
+        await _link_duplicate_if_needed(
+            workspace_id,
+            request.conversation_id,
+            duplicate,
+            content_hash=url_hash,
+            canonical_url=canonical_url,
+        )
         logger.info(f"Duplicate GitHub repository detected: {canonical_url}. Reusing existing '{duplicate['filename']}'.")
         return success_response(
             message="GitHub repository already indexed in this workspace — reused existing embeddings (0 tokens used).",
@@ -550,11 +610,9 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
         logger.exception("Failed to look up document paths for workspace %s", workspace_id)
         raise HTTPException(status_code=500, detail="Failed to remove document records.")
 
-    # 2. Database chunks and vector store delete
+    # 2. Database chunks delete
     try:
         chunks_deleted = await delete_document_chunks(filename, workspace_id=workspace_id, conversation_id=conversation_id)
-        from backend.database.vector_db import delete_vector_store_documents
-        delete_vector_store_documents(filename, workspace_id=workspace_id, conversation_id=conversation_id)
     except Exception:
         logger.exception("Failed to remove database records for workspace %s", workspace_id)
         raise HTTPException(status_code=500, detail="Failed to remove document records.")
@@ -562,7 +620,7 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
     if not owned_paths and chunks_deleted == 0:
         raise HTTPException(status_code=404, detail="File not found in active workspace")
 
-    # 3. Physically delete only resolved paths owned by this workspace (or unshared legacy flat files)
+    # 3. Determine remaining workspace references before deleting vectors or physical files
     remaining_ws_paths: set[str] = set()
     remaining_resolved_paths: set[str] = set()
     if conversation_id is not None and owned_paths:
@@ -575,6 +633,25 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
         except Exception:
             logger.exception("Failed to check remaining workspace paths for workspace %s", workspace_id)
             raise HTTPException(status_code=500, detail="Failed to delete file physically.")
+
+    orphaned_sources: list[str] = []
+    for raw_path in owned_paths:
+        if raw_path in remaining_ws_paths:
+            continue
+        resolved_info = _resolve_workspace_deletable_path(raw_path, workspace_id)
+        if resolved_info is not None and resolved_info[0] in remaining_resolved_paths:
+            continue
+        orphaned_sources.append(raw_path)
+
+    if orphaned_sources:
+        try:
+            from backend.database.vector_db import delete_vector_store_sources
+            delete_vector_store_sources(orphaned_sources, workspace_id=workspace_id)
+        except Exception:
+            logger.exception("Failed to remove vector store records for workspace %s", workspace_id)
+            raise HTTPException(status_code=500, detail="Failed to remove document records.")
+
+    # 4. Physically delete only resolved paths owned by this workspace (or unshared legacy flat files)
 
     physical_deleted = False
     for raw_path in owned_paths:

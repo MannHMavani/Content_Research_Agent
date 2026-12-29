@@ -5,7 +5,7 @@ import asyncio
 from fastapi import HTTPException
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores.utils import filter_complex_metadata
-from backend.database.database import add_documents, add_triplets
+from backend.database.database import add_documents, add_triplets, delete_documents_by_ids
 from backend.config.settings import settings
 from backend.utils.file_paths import (
     get_workspace_frames_dir,
@@ -206,7 +206,7 @@ from backend.services.deduplication import compute_file_sha256
 async def process_document(file_path: str, workspace_id: int, conversation_id: int = None, task_id: int = None) -> int:
     ext = os.path.splitext(file_path)[1].lower()
     filename = os.path.basename(file_path)
-    file_hash = compute_file_sha256(file_path) if os.path.exists(file_path) else None
+    file_hash = await asyncio.to_thread(compute_file_sha256, file_path) if os.path.exists(file_path) else None
     from langchain_core.documents import Document
     
     if task_id:
@@ -293,7 +293,7 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
             message=f"Indexing {len(splits)} chunks in full-text search", 
             status="PROCESSING"
         )
-    inserted_ids = await add_documents(splits, workspace_id)
+    inserted_ids = await add_documents(splits, workspace_id, conversation_id=conversation_id)
     print(f"Added {len(splits)} chunks to local Postgres documents table")
     
     # 4. Store in Chroma Vector Store
@@ -309,8 +309,14 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
         from backend.database.vector_db import add_documents_to_vector_store
         await asyncio.to_thread(add_documents_to_vector_store, splits, workspace_id)
         print("Indexed chunks into vector store")
-    except Exception as e:
-        print(f"Failed to save to vector store: {e}")
+    except Exception:
+        logger.exception("Failed to save to vector store for workspace %s; rolling back Postgres records", workspace_id)
+        if inserted_ids:
+            try:
+                await delete_documents_by_ids(inserted_ids, workspace_id)
+            except Exception:
+                logger.exception("Failed to roll back Postgres documents %s for workspace %s", inserted_ids, workspace_id)
+        raise
         
     # 5. Extract and Store Knowledge Graph triplets (GraphRAG)
     if conversation_id is not None:
