@@ -1,9 +1,6 @@
-import asyncio
 import io
-import os
 import threading
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
@@ -427,3 +424,48 @@ def test_delete_file_workspace_wide_deletes_orphaned_sources_without_legacy_help
     assert not ws_file.exists()
     delete_docs_mock.assert_not_called()
     delete_sources_mock.assert_called_once_with([str(ws_file)], workspace_id=1)
+
+
+@pytest.mark.asyncio
+async def test_delete_file_offloads_vector_delete_and_surfaces_chroma_error(isolated_storage, monkeypatch):
+    from fastapi import HTTPException
+
+    ws_file = isolated_storage["upload_dir"] / "ws_1" / "slot5" / "offload.txt"
+    ws_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_file.write_bytes(b"offload")
+
+    main_thread_id = threading.get_ident()
+    observed = {}
+
+    def fake_delete_sources(sources, workspace_id=None):
+        observed["thread_id"] = threading.get_ident()
+        observed["args"] = (sources, workspace_id)
+
+    monkeypatch.setattr(ingestion_router, "delete_document_chunks", AsyncMock(return_value=1))
+    monkeypatch.setattr(ingestion_router, "get_document_paths_for_file", AsyncMock(return_value=[str(ws_file)]))
+    monkeypatch.setattr(ingestion_router, "is_storage_path_referenced_by_other_workspace", AsyncMock(return_value=False))
+
+    with patch("backend.database.vector_db.delete_vector_store_sources", side_effect=fake_delete_sources):
+        resp = await ingestion_router.delete_file(
+            filename="offload.txt",
+            conversation_id=None,
+            current_user={"workspace_id": 1},
+        )
+
+    assert resp.status == 200
+    assert observed["thread_id"] != main_thread_id
+    assert observed["args"] == ([str(ws_file)], 1)
+    assert not ws_file.exists()
+
+    # Chroma error stops physical deletion and returns HTTP 500
+    ws_file.parent.mkdir(parents=True, exist_ok=True)
+    ws_file.write_bytes(b"keep-on-error")
+    with patch("backend.database.vector_db.delete_vector_store_sources", side_effect=RuntimeError("chroma boom")):
+        with pytest.raises(HTTPException) as exc_info:
+            await ingestion_router.delete_file(
+                filename="offload.txt",
+                conversation_id=None,
+                current_user={"workspace_id": 1},
+            )
+    assert exc_info.value.status_code == 500
+    assert ws_file.exists()

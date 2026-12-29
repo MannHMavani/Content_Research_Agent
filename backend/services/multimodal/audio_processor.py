@@ -1,3 +1,4 @@
+import logging
 import os
 import subprocess
 import tempfile
@@ -5,6 +6,8 @@ import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 MAX_WHISPER_BYTES = 25 * 1024 * 1024
 SEGMENT_SECONDS = 600
@@ -98,7 +101,7 @@ def _chunks_from_whisper_result(
         if not text:
             continue
 
-        start = float(seg.get("start", 0.0)) + time_offset
+        start = float(seg.get("start") or 0.0) + time_offset
 
         if current_start_seconds is None:
             current_start_seconds = start
@@ -206,7 +209,20 @@ def process_audio_file(file_path: str) -> list:
             "-segment_time", str(SEGMENT_SECONDS),
             segment_pattern,
         ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+        except subprocess.CalledProcessError as exc:
+            stderr_snippet = (exc.stderr or "").strip()[-300:]
+            logger.error(
+                "FFmpeg failed splitting %s (exit %s): %s",
+                filename,
+                exc.returncode,
+                stderr_snippet or "<no stderr>",
+            )
+            detail = f": {stderr_snippet}" if stderr_snippet else ""
+            raise RuntimeError(
+                f"FFmpeg failed to split audio file {filename} (exit {exc.returncode}){detail}"
+            ) from exc
 
         segment_paths = sorted(
             os.path.join(tmp_dir, name)

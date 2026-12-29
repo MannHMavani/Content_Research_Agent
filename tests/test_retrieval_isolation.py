@@ -102,6 +102,7 @@ def test_alembic_migration_imports_and_defines_upgrade_downgrade():
         fake_op.execute.assert_called_once()
         sql_text = str(fake_op.execute.call_args.args[0])
         assert "INSERT INTO conversation_documents" in sql_text
+        assert "^[1-9][0-9]{0,8}$" in sql_text
         assert "ON CONFLICT" in sql_text.upper()
 
         fake_op.reset_mock()
@@ -583,6 +584,34 @@ def test_delete_vector_store_sources_uses_exact_where_filter(monkeypatch):
     fake_client.reset_mock()
     vector_db.delete_vector_store_sources([], workspace_id=3)
     fake_client.get_collection.assert_not_called()
+
+
+def test_delete_vector_store_sources_missing_collection_and_error_propagation(monkeypatch):
+    import chromadb.errors
+
+    fake_client = MagicMock()
+    monkeypatch.setattr(vector_db, "get_raw_chroma_client", lambda: fake_client)
+
+    # Missing collection (NotFoundError) returns cleanly
+    fake_client.get_collection.side_effect = chromadb.errors.NotFoundError("Collection [workspace_3] does not exist")
+    assert vector_db.delete_vector_store_sources(["/uploads/ws_3/a.pdf"], workspace_id=3) is None
+
+    # Missing collection message (ValueError) returns cleanly
+    fake_client.get_collection.side_effect = ValueError("Collection workspace_3 does not exist")
+    assert vector_db.delete_vector_store_sources(["/uploads/ws_3/a.pdf"], workspace_id=3) is None
+
+    # Unexpected get_collection error must propagate
+    fake_client.get_collection.side_effect = RuntimeError("chroma backend unavailable")
+    with pytest.raises(RuntimeError, match="chroma backend unavailable"):
+        vector_db.delete_vector_store_sources(["/uploads/ws_3/a.pdf"], workspace_id=3)
+
+    # Unexpected collection.delete error must propagate
+    fake_collection = MagicMock()
+    fake_collection.delete.side_effect = RuntimeError("chroma delete failed")
+    fake_client.get_collection.side_effect = None
+    fake_client.get_collection.return_value = fake_collection
+    with pytest.raises(RuntimeError, match="chroma delete failed"):
+        vector_db.delete_vector_store_sources(["/uploads/ws_3/a.pdf"], workspace_id=3)
 
 
 @pytest.mark.asyncio

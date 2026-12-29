@@ -74,7 +74,8 @@ async def test_web_extractor_converts_table_without_duplicating_cells(tmp_path, 
     monkeypatch.setattr(web_extractor.settings, "UPLOAD_DIR", str(tmp_path))
 
     _, out_path = await web_extractor.extract_web_article("https://example.com/pricing")
-    content = open(out_path, encoding="utf-8").read()
+    with open(out_path, encoding="utf-8") as f:
+        content = f.read()
 
     assert r"| Plan \| Tier | Details |" in content
     assert "| --- | --- |" in content
@@ -125,7 +126,8 @@ async def test_web_extractor_preserves_article_inside_layout_table(tmp_path, mon
     monkeypatch.setattr(web_extractor.settings, "UPLOAD_DIR", str(tmp_path))
 
     _, out_path = await web_extractor.extract_web_article("https://example.com/legacy")
-    content = open(out_path, encoding="utf-8").read()
+    with open(out_path, encoding="utf-8") as f:
+        content = f.read()
 
     assert "Lead paragraph inside a layout table wrapper." in content
     assert "| Metric | Value |" in content
@@ -211,7 +213,8 @@ async def test_youtube_extractor_runs_blocking_calls_off_event_loop(tmp_path, mo
     assert observed_threads["yt_dlp"] != main_thread
     assert observed_threads["whisper"] != main_thread
     assert not created_audio.exists(), "Downloaded temp audio file must be deleted in finally"
-    assert "Hello from fallback transcript." in open(out_path, encoding="utf-8").read()
+    with open(out_path, encoding="utf-8") as f:
+        assert "Hello from fallback transcript." in f.read()
 
 
 @pytest.mark.asyncio
@@ -577,3 +580,55 @@ def test_audio_processor_raises_value_error_if_segment_exceeds_limit(tmp_path, m
 
     with pytest.raises(ValueError, match="25 MB"):
         audio_processor.process_audio_file(str(large_file))
+
+
+def test_audio_processor_handles_null_segment_start(tmp_path, monkeypatch):
+    from backend.services.multimodal import audio_processor
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    audio_file = tmp_path / "null_start.mp3"
+    audio_file.write_bytes(b"small-audio")
+
+    def fake_post(*args, **kwargs):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "duration": 5.0,
+            "segments": [{"start": None, "text": "Null start segment."}],
+        }
+        return resp
+
+    monkeypatch.setattr(audio_processor.httpx, "post", fake_post)
+    chunks = audio_processor.process_audio_file(str(audio_file))
+
+    assert len(chunks) == 1
+    assert chunks[0]["metadata"]["start_seconds"] == pytest.approx(0.0)
+    assert chunks[0]["metadata"]["timestamp"] == "00:00"
+
+
+def test_audio_processor_ffmpeg_failure_surfaces_bounded_stderr(tmp_path, monkeypatch):
+    import subprocess
+    from backend.services.multimodal import audio_processor, video_processor
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    monkeypatch.setattr(video_processor.shutil, "which", lambda name: "/usr/local/bin/ffmpeg")
+
+    large_file = tmp_path / "bad_split.wav"
+    with open(large_file, "wb") as f:
+        f.truncate(audio_processor.MAX_WHISPER_BYTES + 10)
+
+    captured_kwargs = {}
+    long_stderr = "X" * 400 + "TAIL_ERROR_MARKER"
+
+    def fake_run(cmd, **kwargs):
+        captured_kwargs.update(kwargs)
+        raise subprocess.CalledProcessError(returncode=1, cmd=cmd, stderr=long_stderr)
+
+    monkeypatch.setattr(audio_processor.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="TAIL_ERROR_MARKER") as exc_info:
+        audio_processor.process_audio_file(str(large_file))
+
+    assert captured_kwargs.get("capture_output") is True
+    assert captured_kwargs.get("text") is True
+    assert "TAIL_ERROR_MARKER" in str(exc_info.value)
+    assert "X" * 301 not in str(exc_info.value)

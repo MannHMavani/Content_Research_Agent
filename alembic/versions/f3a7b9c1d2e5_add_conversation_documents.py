@@ -54,7 +54,7 @@ def upgrade() -> None:
                     d.id AS doc_id,
                     d.workspace_id AS workspace_id,
                     CASE
-                        WHEN d.metadata_json->>'conversation_id' ~ '^[0-9]+$'
+                        WHEN d.metadata_json->>'conversation_id' ~ '^[1-9][0-9]{0,8}$'
                         THEN (d.metadata_json->>'conversation_id')::integer
                         ELSE NULL
                     END AS conv_id

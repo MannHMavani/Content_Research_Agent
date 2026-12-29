@@ -646,7 +646,7 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
     if orphaned_sources:
         try:
             from backend.database.vector_db import delete_vector_store_sources
-            delete_vector_store_sources(orphaned_sources, workspace_id=workspace_id)
+            await asyncio.to_thread(delete_vector_store_sources, orphaned_sources, workspace_id=workspace_id)
         except Exception:
             logger.exception("Failed to remove vector store records for workspace %s", workspace_id)
             raise HTTPException(status_code=500, detail="Failed to remove document records.")
