@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import time
@@ -45,24 +46,12 @@ async def fetch_youtube_metadata(video_id: str) -> dict:
         pass
     return {"title": f"YouTube Video ({video_id})", "author": "Unknown Creator"}
 
-async def extract_youtube_transcript(url: str, workspace_id: int | None = None) -> tuple[str, str]:
-    """
-    Extracts transcript from a YouTube video URL using official captions or audio transcription fallback.
-    Returns: (clean_filename, file_path)
-    """
-    video_id = extract_youtube_video_id(url)
-    meta = await fetch_youtube_metadata(video_id)
-    title = meta["title"]
-    author = meta["author"]
-
-    transcript_text = None
-    extraction_method = "Official Captions"
-
-    # 1. Attempt Instant Subtitle Extraction via youtube-transcript-api
+def _fetch_youtube_captions_sync(video_id: str) -> str | None:
+    """Blocking helper that fetches and formats official YouTube captions."""
     try:
         from youtube_transcript_api import YouTubeTranscriptApi
         api = YouTubeTranscriptApi()
-        
+
         snippets = None
         try:
             # First try direct fetch
@@ -83,74 +72,99 @@ async def extract_youtube_transcript(url: str, workspace_id: int | None = None) 
             except Exception:
                 snippets = None
 
-        if snippets:
-            formatted_chunks = []
-            current_chunk = []
-            current_start = 0.0
+        if not snippets:
+            return None
 
-            for s in snippets:
-                text = getattr(s, 'text', '') if hasattr(s, 'text') else str(s.get('text', ''))
-                start = getattr(s, 'start', 0.0) if hasattr(s, 'start') else float(s.get('start', 0.0))
-                
-                text = text.replace('\n', ' ').strip()
-                if not text:
-                    continue
+        formatted_chunks = []
+        current_chunk = []
+        current_start = 0.0
 
-                if not current_chunk:
-                    current_start = start
-                
-                current_chunk.append(text)
+        for s in snippets:
+            text = getattr(s, 'text', '') if hasattr(s, 'text') else str(s.get('text', ''))
+            start = getattr(s, 'start', 0.0) if hasattr(s, 'start') else float(s.get('start', 0.0))
 
-                # Group into paragraphs roughly every 25 seconds or 45 words
-                if (start - current_start >= 25.0) or len(' '.join(current_chunk).split()) >= 45:
-                    timestamp_str = format_timestamp(current_start)
-                    formatted_chunks.append(f"**[{timestamp_str}]** {' '.join(current_chunk)}")
-                    current_chunk = []
+            text = text.replace('\n', ' ').strip()
+            if not text:
+                continue
 
-            if current_chunk:
+            if not current_chunk:
+                current_start = start
+
+            current_chunk.append(text)
+
+            # Group into paragraphs roughly every 25 seconds or 45 words
+            if (start - current_start >= 25.0) or len(' '.join(current_chunk).split()) >= 45:
                 timestamp_str = format_timestamp(current_start)
                 formatted_chunks.append(f"**[{timestamp_str}]** {' '.join(current_chunk)}")
+                current_chunk = []
 
-            transcript_text = "\n\n".join(formatted_chunks)
+        if current_chunk:
+            timestamp_str = format_timestamp(current_start)
+            formatted_chunks.append(f"**[{timestamp_str}]** {' '.join(current_chunk)}")
 
+        return "\n\n".join(formatted_chunks)
     except Exception as e:
         print(f"Subtitle extraction failed for {video_id}: {e}")
+        return None
 
-    # 2. Fallback: Download audio track with yt-dlp & transcribe with Whisper
+
+def _download_and_transcribe_youtube_audio_sync(video_id: str) -> str | None:
+    """Blocking helper that downloads YouTube audio via yt-dlp and transcribes it via Whisper."""
+    temp_dir = tempfile.gettempdir()
+    temp_audio_template = os.path.join(temp_dir, f"yt_audio_{video_id}_%(id)s.%(ext)s")
+    downloaded_audio_path = None
+
+    try:
+        import yt_dlp
+        ydl_opts = {
+            'format': 'm4a/bestaudio/best',
+            'outtmpl': temp_audio_template,
+            'max_filesize': 25 * 1024 * 1024,  # Max 25 MB
+            'quiet': True,
+            'no_warnings': True,
+            'noplaylist': True
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+            downloaded_audio_path = ydl.prepare_filename(info)
+
+        if downloaded_audio_path and os.path.exists(downloaded_audio_path):
+            from backend.services.multimodal.audio_processor import process_audio_file
+            audio_chunks = process_audio_file(downloaded_audio_path)
+            if audio_chunks:
+                return "\n\n".join(c["content"] for c in audio_chunks)
+        return None
+    except Exception as e:
+        print(f"Audio fallback failed for {video_id}: {e}")
+        return None
+    finally:
+        if downloaded_audio_path and os.path.exists(downloaded_audio_path):
+            try:
+                os.remove(downloaded_audio_path)
+            except OSError:
+                pass
+
+
+async def extract_youtube_transcript(url: str, workspace_id: int | None = None) -> tuple[str, str]:
+    """
+    Extracts transcript from a YouTube video URL using official captions or audio transcription fallback.
+    Returns: (clean_filename, file_path)
+    """
+    video_id = extract_youtube_video_id(url)
+    meta = await fetch_youtube_metadata(video_id)
+    title = meta["title"]
+    author = meta["author"]
+
+    extraction_method = "Official Captions"
+
+    # 1. Attempt Instant Subtitle Extraction via youtube-transcript-api off the event loop
+    transcript_text = await asyncio.to_thread(_fetch_youtube_captions_sync, video_id)
+
+    # 2. Fallback: Download audio track with yt-dlp & transcribe with Whisper off the event loop
     if not transcript_text:
         extraction_method = "Groq Whisper Audio AI"
-        temp_dir = tempfile.gettempdir()
-        temp_audio_template = os.path.join(temp_dir, f"yt_audio_{video_id}_%(id)s.%(ext)s")
-        downloaded_audio_path = None
-
-        try:
-            import yt_dlp
-            ydl_opts = {
-                'format': 'm4a/bestaudio/best',
-                'outtmpl': temp_audio_template,
-                'max_filesize': 25 * 1024 * 1024, # Max 25 MB
-                'quiet': True,
-                'no_warnings': True,
-                'noplaylist': True
-            }
-
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
-                downloaded_audio_path = ydl.prepare_filename(info)
-
-            if downloaded_audio_path and os.path.exists(downloaded_audio_path):
-                from backend.services.multimodal.audio_processor import process_audio_file
-                audio_chunks = process_audio_file(downloaded_audio_path)
-                if audio_chunks:
-                    transcript_text = "\n\n".join(c["content"] for c in audio_chunks)
-        except Exception as e:
-            print(f"Audio fallback failed for {video_id}: {e}")
-        finally:
-            if downloaded_audio_path and os.path.exists(downloaded_audio_path):
-                try:
-                    os.remove(downloaded_audio_path)
-                except OSError:
-                    pass
+        transcript_text = await asyncio.to_thread(_download_and_transcribe_youtube_audio_sync, video_id)
 
     if not transcript_text or len(transcript_text.strip()) < 20:
         raise HTTPException(
