@@ -152,6 +152,20 @@ def test_storage_blocks_symlink_escape(isolated_storage):
     resp_legacy = client.get("/storage/uploads/legacy_link.pdf")
     assert resp_legacy.status_code == 403
 
+    ws2_upload = isolated_storage["upload_dir"] / "ws_2" / "abc" / "secret.pdf"
+    ws2_upload.parent.mkdir(parents=True, exist_ok=True)
+    ws2_upload.write_bytes(b"ws2-secret")
+    cross_ws_upload_link = isolated_storage["upload_dir"] / "cross_ws_link.pdf"
+    cross_ws_upload_link.symlink_to(ws2_upload)
+    assert client.get("/storage/uploads/cross_ws_link.pdf").status_code == 403
+
+    ws2_frame = isolated_storage["frames_dir"] / "ws_2" / "secret_frame_001.jpg"
+    ws2_frame.parent.mkdir(parents=True, exist_ok=True)
+    ws2_frame.write_bytes(b"ws2-frame-secret")
+    cross_ws_frame_link = isolated_storage["frames_dir"] / "cross_ws_frame.jpg"
+    cross_ws_frame_link.symlink_to(ws2_frame)
+    assert client.get("/storage/extracted_frames/cross_ws_frame.jpg").status_code == 403
+
 
 def test_storage_legacy_flat_file_checks_db_ownership(isolated_storage, monkeypatch):
     legacy_upload = isolated_storage["upload_dir"] / "old_doc.pdf"
@@ -199,15 +213,28 @@ def test_storage_rejects_token_without_workspace_id(isolated_storage):
 
 
 @pytest.mark.asyncio
-async def test_workspace_owns_storage_file_matches_metadata():
+async def test_workspace_owns_storage_file_matches_metadata(isolated_storage):
     from backend.database import database
 
+    legacy_upload_path = str(isolated_storage["upload_dir"] / "report.pdf")
+    legacy_frame_path = str(isolated_storage["frames_dir"] / "clip_frame_002.jpg")
+    scoped_upload_path = str(isolated_storage["upload_dir"] / "ws_1" / "abc" / "scoped.pdf")
+    scoped_frame_path = str(isolated_storage["frames_dir"] / "ws_1" / "scoped_frame_002.jpg")
+
     rows = [
-        {"source": "/abs/storage/uploads/ws_1/abc/report.pdf"},
+        {"source": legacy_upload_path},
+        {"source": "relative_legacy.pdf"},
+        {"source": "uploads/uploads_rel.pdf"},
+        {"source": scoped_upload_path},
+        {"source": "uploads/ws_1/abc/rel_scoped.pdf"},
         {
-            "source": "/abs/storage/uploads/ws_1/def/clip.mp4",
+            "source": str(isolated_storage["upload_dir"] / "ws_1" / "def" / "clip.mp4"),
             "frame_url": "/storage/extracted_frames/ws_1/my%20clip_frame_001.jpg",
-            "frame_path": "/abs/storage/extracted_frames/ws_1/clip_frame_002.jpg",
+            "frame_path": scoped_frame_path,
+        },
+        {
+            "frame_url": "/storage/extracted_frames/legacy%20clip_frame_001.jpg",
+            "frame_path": legacy_frame_path,
         },
         None,
         "not-a-dict",
@@ -221,12 +248,74 @@ async def test_workspace_owns_storage_file_matches_metadata():
     fake_cm.__aexit__.return_value = False
 
     with patch.object(database, "AsyncSessionLocal", return_value=fake_cm):
+        # Genuine legacy flat entries return True
         assert await database.workspace_owns_storage_file(1, "report.pdf", "uploads") is True
-        assert await database.workspace_owns_storage_file(1, "other.pdf", "uploads") is False
-        assert await database.workspace_owns_storage_file(1, "my clip_frame_001.jpg", "extracted_frames") is True
+        assert await database.workspace_owns_storage_file(1, "relative_legacy.pdf", "uploads") is True
+        assert await database.workspace_owns_storage_file(1, "uploads_rel.pdf", "uploads") is True
+        assert await database.workspace_owns_storage_file(1, "legacy clip_frame_001.jpg", "extracted_frames") is True
         assert await database.workspace_owns_storage_file(1, "clip_frame_002.jpg", "extracted_frames") is True
+
+        # Workspace-scoped entries must NEVER authorize legacy flat access
+        assert await database.workspace_owns_storage_file(1, "scoped.pdf", "uploads") is False
+        assert await database.workspace_owns_storage_file(1, "rel_scoped.pdf", "uploads") is False
+        assert await database.workspace_owns_storage_file(1, "my clip_frame_001.jpg", "extracted_frames") is False
+        assert await database.workspace_owns_storage_file(1, "scoped_frame_002.jpg", "extracted_frames") is False
+
+        # Negative / empty checks
+        assert await database.workspace_owns_storage_file(1, "other.pdf", "uploads") is False
         assert await database.workspace_owns_storage_file(1, "report.pdf", "extracted_frames") is False
         assert await database.workspace_owns_storage_file(1, "", "uploads") is False
+
+
+def test_storage_legacy_flat_denies_workspace_scoped_metadata_collision(isolated_storage):
+    from backend.database import database
+
+    # Workspace 1 owns genuine legacy flat files on disk.
+    ws1_legacy_upload = isolated_storage["upload_dir"] / "report.pdf"
+    ws1_legacy_upload.write_bytes(b"ws1-legacy-report")
+    ws1_legacy_frame = isolated_storage["frames_dir"] / "demo_frame_001.jpg"
+    ws1_legacy_frame.write_bytes(b"ws1-legacy-frame")
+
+    # Workspace 2 uploaded its own scoped files with matching basenames.
+    ws2_rows = [
+        {"source": str(isolated_storage["upload_dir"] / "ws_2" / "slot99" / "report.pdf")},
+        {
+            "source": str(isolated_storage["upload_dir"] / "ws_2" / "slot99" / "demo.mp4"),
+            "frame_url": "/storage/extracted_frames/ws_2/demo_frame_001.jpg",
+            "frame_path": str(isolated_storage["frames_dir"] / "ws_2" / "demo_frame_001.jpg"),
+        },
+    ]
+    ws1_rows = [
+        {"source": str(ws1_legacy_upload)},
+        {
+            "frame_url": "/storage/extracted_frames/demo_frame_001.jpg",
+            "frame_path": str(ws1_legacy_frame),
+        },
+    ]
+
+    def _mock_session_for(rows):
+        fake_result = MagicMock()
+        fake_result.scalars.return_value = rows
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = fake_result
+        fake_cm = AsyncMock()
+        fake_cm.__aenter__.return_value = fake_session
+        fake_cm.__aexit__.return_value = False
+        return fake_cm
+
+    ws2_client = _client_with_ws(workspace_id=2)
+    with patch.object(database, "AsyncSessionLocal", side_effect=lambda: _mock_session_for(ws2_rows)):
+        assert ws2_client.get("/storage/uploads/report.pdf").status_code == 404
+        assert ws2_client.get("/storage/extracted_frames/demo_frame_001.jpg").status_code == 404
+
+    ws1_client = _client_with_ws(workspace_id=1)
+    with patch.object(database, "AsyncSessionLocal", side_effect=lambda: _mock_session_for(ws1_rows)):
+        r_up = ws1_client.get("/storage/uploads/report.pdf")
+        assert r_up.status_code == 200
+        assert r_up.content == b"ws1-legacy-report"
+        r_fr = ws1_client.get("/storage/extracted_frames/demo_frame_001.jpg")
+        assert r_fr.status_code == 200
+        assert r_fr.content == b"ws1-legacy-frame"
 
 
 def test_video_processor_emits_workspace_scoped_frame_url(isolated_storage, monkeypatch):

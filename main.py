@@ -115,6 +115,8 @@ async def serve_storage_file(path: str, current_user: dict = Depends(get_current
             category = "uploads"
 
         resolved = resolve_within_directory(base_dir, subpath)
+        if os.path.dirname(resolved) != os.path.realpath(base_dir):
+            raise HTTPException(status_code=403, detail="Access denied")
         if not await workspace_owns_storage_file(workspace_id, subpath, category):
             raise HTTPException(
                 status_code=404,

@@ -274,30 +274,66 @@ async def get_files_for_conversation(workspace_id: int, conversation_id: int) ->
     return await get_files_for_workspace(workspace_id, conversation_id=conversation_id)
 
 
+_WS_SEGMENT_RE = re.compile(r"(?:^|/)ws_\d+(?:/|$)")
+
+
+def _is_legacy_flat_ref(
+    raw_value: str,
+    base_dir: str,
+    category: str,
+    filename: str,
+    is_url: bool = False,
+) -> bool:
+    """Return True only when `raw_value` refers to a legacy flat file directly inside `base_dir`."""
+    if not isinstance(raw_value, str) or not raw_value:
+        return False
+    value = unquote(unquote(raw_value)) if is_url else raw_value
+    if "\x00" in value or "\\" in value or value.endswith("/"):
+        return False
+    if _WS_SEGMENT_RE.search(value):
+        return False
+    parts = [p for p in value.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
+    if parts[-1] != filename:
+        return False
+    if len(parts) == 1 and not value.startswith("/"):
+        return True
+    if is_url:
+        return parts in ([category, filename], ["storage", category, filename])
+    if os.path.isabs(value):
+        return os.path.realpath(os.path.dirname(value)) == os.path.realpath(base_dir)
+    return parts in ([category, filename], ["storage", category, filename])
+
+
 async def workspace_owns_storage_file(
     workspace_id: int,
     filename: str,
     category: str = "uploads",
 ) -> bool:
-    """Return True if any document chunk in `workspace_id` references `filename`."""
+    """Return True if any legacy flat document chunk in `workspace_id` references `filename`."""
     if not filename:
         return False
+    if category == "extracted_frames":
+        base_dir = os.path.join(settings.STORAGE_DIR, "extracted_frames")
+        normalized_category = "extracted_frames"
+    else:
+        base_dir = settings.UPLOAD_DIR
+        normalized_category = "uploads"
+
     async with AsyncSessionLocal() as session:
         stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
         res = await session.execute(stmt)
         for meta in res.scalars():
             if not isinstance(meta, dict):
                 continue
-            if category == "extracted_frames":
-                frame_url = meta.get("frame_url")
-                frame_path = meta.get("frame_path")
-                if isinstance(frame_url, str) and os.path.basename(unquote(frame_url)) == filename:
+            if normalized_category == "extracted_frames":
+                if _is_legacy_flat_ref(meta.get("frame_url"), base_dir, normalized_category, filename, is_url=True):
                     return True
-                if isinstance(frame_path, str) and os.path.basename(frame_path) == filename:
+                if _is_legacy_flat_ref(meta.get("frame_path"), base_dir, normalized_category, filename, is_url=False):
                     return True
             else:
-                source = meta.get("source")
-                if isinstance(source, str) and os.path.basename(source) == filename:
+                if _is_legacy_flat_ref(meta.get("source"), base_dir, normalized_category, filename, is_url=False):
                     return True
     return False
 
