@@ -1,10 +1,22 @@
 import os
+import shutil
 import subprocess
 import glob
+import uuid
 from backend.config.settings import settings
 from backend.services.multimodal.audio_processor import process_audio_file, format_timestamp
 from backend.services.multimodal.image_processor import caption_image_with_vision
 from backend.utils.file_paths import get_workspace_frames_dir
+
+
+def get_ffmpeg_path() -> str:
+    """Returns the ffmpeg binary path from PATH, or raises RuntimeError if missing."""
+    ffmpeg_path = shutil.which("ffmpeg")
+    if not ffmpeg_path:
+        raise RuntimeError(
+            "ffmpeg binary not found on PATH. Install ffmpeg to process video files."
+        )
+    return ffmpeg_path
 
 def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
     """
@@ -33,7 +45,9 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
     os.makedirs(frames_dir, exist_ok=True)
     
     base_name_no_ext = os.path.splitext(filename)[0]
-    temp_audio_path = os.path.join(temp_dir, f"{base_name_no_ext}_mono.wav")
+    temp_audio_filename = f"{base_name_no_ext}_{uuid.uuid4().hex[:8]}_mono.wav"
+    temp_audio_path = os.path.join(temp_dir, temp_audio_filename)
+    ffmpeg_path = get_ffmpeg_path()
     
     chunks = []
     
@@ -41,7 +55,7 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
     try:
         print(f"Extracting audio from video: {filename}...")
         ffmpeg_audio_cmd = [
-            "/opt/homebrew/bin/ffmpeg", "-y",
+            ffmpeg_path, "-y",
             "-i", file_path,
             "-vn",
             "-ar", "16000",
@@ -58,7 +72,10 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
             chunk["metadata"]["source"] = file_path
             chunk["metadata"]["filename"] = filename
             chunk["metadata"]["media_type"] = "video"
-            chunk["content"] = chunk["content"].replace(f"Audio Transcription ({base_name_no_ext}_mono.wav)", f"Video Transcription ({filename})")
+            chunk["content"] = chunk["content"].replace(
+                f"Audio Transcription ({temp_audio_filename})",
+                f"Video Transcription ({filename})",
+            )
         
         chunks.extend(audio_chunks)
             
@@ -79,7 +96,7 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
         frame_pattern = os.path.join(frames_dir, f"{base_name_no_ext}_frame_%03d.jpg")
         
         ffmpeg_frame_cmd = [
-            "/opt/homebrew/bin/ffmpeg", "-y",
+            ffmpeg_path, "-y",
             "-i", file_path,
             "-vf", "fps=1/10",  # Extract 1 frame every 10 seconds
             "-q:v", "2",        # High quality JPG

@@ -267,6 +267,49 @@
         .prose blockquote { border-left: 4px solid #7c3aed; padding-left: 1.25em; color: #475569; font-style: italic; background: rgba(124, 58, 237, 0.04); padding-top: 4px; padding-bottom: 4px; border-radius: 0 8px 8px 0; }
         .dark .prose blockquote { border-left-color: #8b5cf6; color: #94a3b8; background: rgba(139, 92, 246, 0.05); }
 
+        /* Inline media:// playback pill links */
+        .prose a[href^="media://"] {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.125rem 0.6rem;
+            border-radius: 9999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            line-height: 1.4;
+            text-decoration: none;
+            color: #4f46e5;
+            background: rgba(99, 102, 241, 0.1);
+            border: 1px solid rgba(99, 102, 241, 0.25);
+            cursor: pointer;
+            transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+            vertical-align: baseline;
+        }
+        .prose a[href^="media://"]::before {
+            content: "▶";
+            font-size: 0.62rem;
+            line-height: 1;
+            opacity: 0.85;
+        }
+        .prose a[href^="media://"]:hover {
+            color: #4338ca;
+            background: rgba(99, 102, 241, 0.18);
+            border-color: rgba(99, 102, 241, 0.45);
+            box-shadow: 0 2px 10px -2px rgba(99, 102, 241, 0.28);
+            transform: translateY(-0.5px);
+        }
+        .dark .prose a[href^="media://"] {
+            color: #c4b5fd;
+            background: rgba(139, 92, 246, 0.18);
+            border: 1px solid rgba(167, 139, 250, 0.35);
+        }
+        .dark .prose a[href^="media://"]:hover {
+            color: #ede9fe;
+            background: rgba(139, 92, 246, 0.3);
+            border-color: rgba(167, 139, 250, 0.6);
+            box-shadow: 0 2px 12px -2px rgba(139, 92, 246, 0.4);
+        }
+
         /* ============================================================ */
         /* INLINE CODE & CODE BLOCKS (Clean, Elegant Badges)            */
         /* ============================================================ */
@@ -1236,6 +1279,28 @@
             </button>
             <img id="image-modal-img" src="" alt="Keyframe image" class="max-h-[82vh] max-w-full rounded-2xl shadow-2xl border border-white/10 object-contain bg-slate-900">
             <p id="image-modal-caption" class="text-slate-200 text-xs font-semibold mt-3 text-center px-4 py-1.5 rounded-full bg-white/10 backdrop-blur-md border border-white/10 shadow-sm"></p>
+        </div>
+    </div>
+
+    <!-- Inline Media Player Modal -->
+    <div id="media-modal" onclick="closeMediaModal()" class="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md hidden flex items-center justify-center p-4 transition-all duration-300 opacity-0 cursor-pointer" role="dialog" aria-modal="true" aria-labelledby="media-modal-title">
+        <div onclick="event.stopPropagation()" class="relative w-full max-w-3xl rounded-3xl bg-white/90 dark:bg-slate-900/90 backdrop-blur-2xl border border-slate-200/80 dark:border-white/10 shadow-2xl overflow-hidden cursor-default">
+            <div class="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200/70 dark:border-white/10 bg-slate-50/70 dark:bg-slate-950/40">
+                <div class="flex items-center gap-2.5 min-w-0">
+                    <div class="w-8 h-8 rounded-xl bg-brand-500/10 border border-brand-500/20 text-brand-600 dark:text-brand-400 flex items-center justify-center shrink-0">
+                        <span class="material-symbols-rounded text-lg">play_circle</span>
+                    </div>
+                    <span id="media-modal-title" class="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">Media Clip</span>
+                    <span id="media-modal-timestamp" class="shrink-0 px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20">0:00</span>
+                </div>
+                <button type="button" onclick="closeMediaModal()" class="w-8 h-8 rounded-xl bg-slate-200/60 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 flex items-center justify-center transition-all shrink-0" title="Close Player">
+                    <span class="material-symbols-rounded text-lg">close</span>
+                </button>
+            </div>
+            <div class="p-4 sm:p-5 bg-slate-950/5 dark:bg-slate-950/60 flex items-center justify-center">
+                <video id="media-modal-video" controls preload="metadata" class="hidden w-full max-h-[70vh] rounded-2xl bg-black border border-slate-200/50 dark:border-white/10 shadow-lg"></video>
+                <audio id="media-modal-audio" controls preload="metadata" class="hidden w-full max-w-xl my-4"></audio>
+            </div>
         </div>
     </div>
 

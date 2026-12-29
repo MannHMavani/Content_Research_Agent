@@ -1,8 +1,19 @@
+import logging
 import os
 import chromadb
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
 from backend.config.settings import settings
+
+logger = logging.getLogger(__name__)
+_CHROMA_NOT_FOUND_ERROR = getattr(getattr(chromadb, "errors", None), "NotFoundError", None)
+
+
+def _is_missing_collection_error(exc: Exception) -> bool:
+    if _CHROMA_NOT_FOUND_ERROR is not None and isinstance(exc, _CHROMA_NOT_FOUND_ERROR):
+        return True
+    msg = str(exc).lower()
+    return "does not exist" in msg or "not found" in msg
 
 _embeddings = None
 
@@ -46,11 +57,30 @@ def add_documents_to_vector_store(documents, workspace_id: int = None):
     db = get_vector_store(workspace_id)
     db.add_documents(documents)
 
-def search_vector_store(query: str, workspace_id: int = None, k: int = 5):
+def search_vector_store(
+    query: str,
+    workspace_id: int = None,
+    k: int = 5,
+    conversation_id: int = None,
+    allowed_sources: list[str] | None = None,
+):
     """
-    Performs semantic search queries against ChromaDB.
+    Performs semantic search queries against ChromaDB, optionally scoped to allowed sources or a conversation.
     """
+    search_filter = None
+    if allowed_sources is not None:
+        if len(allowed_sources) == 0:
+            return []
+        if len(allowed_sources) == 1:
+            search_filter = {"source": allowed_sources[0]}
+        else:
+            search_filter = {"source": {"$in": allowed_sources}}
+    elif conversation_id is not None:
+        search_filter = {"conversation_id": conversation_id}
+
     db = get_vector_store(workspace_id)
+    if search_filter is not None:
+        return db.similarity_search(query, k=k, filter=search_filter)
     return db.similarity_search(query, k=k)
 
 def delete_vector_store_documents(filename: str, workspace_id: int = None, conversation_id: int = None):
@@ -97,6 +127,29 @@ def delete_vector_store_conversation(conversation_id: int, workspace_id: int = N
         collection.delete(where={"conversation_id": conversation_id})
     except Exception as e:
         print(f"Error deleting vector store conversation: {e}")
+
+
+def delete_vector_store_sources(sources: list[str], workspace_id: int = None):
+    """
+    Deletes vector store records matching exact metadata `source` strings without loading PyTorch.
+    """
+    unique_sources = list(dict.fromkeys(s for s in sources if isinstance(s, str) and s))
+    if not unique_sources:
+        return
+    try:
+        client = get_raw_chroma_client()
+        collection_name = f"workspace_{workspace_id}" if workspace_id is not None else "global_docs"
+        try:
+            collection = client.get_collection(collection_name)
+        except Exception as e:
+            if _is_missing_collection_error(e):
+                return
+            raise
+        for source in unique_sources:
+            collection.delete(where={"source": source})
+    except Exception:
+        logger.exception("Error deleting vector store sources for workspace %s", workspace_id)
+        raise
 
 def delete_all_vector_store_documents(workspace_id: int = None):
     """

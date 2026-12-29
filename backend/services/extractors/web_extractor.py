@@ -94,6 +94,55 @@ async def fetch_html_safely(
         raise HTTPException(status_code=400, detail="Failed to fetch webpage.")
 
 
+def _clean_table_cell(cell_el) -> str:
+    """Extracts and normalizes text from a table cell for Markdown rendering."""
+    text = cell_el.get_text(separator=" ", strip=True)
+    text = re.sub(r"\s+", " ", text)
+    return text.replace("|", r"\|")
+
+
+def _html_table_to_markdown(table_el) -> str:
+    """Converts an HTML table element into a GitHub-flavored Markdown table."""
+    header_trs = []
+    body_trs = []
+    foot_trs = []
+
+    for child in table_el.find_all(["thead", "tbody", "tfoot", "tr"], recursive=False):
+        name = child.name.lower()
+        if name == "thead":
+            header_trs.extend(child.find_all("tr", recursive=False))
+        elif name == "tbody":
+            body_trs.extend(child.find_all("tr", recursive=False))
+        elif name == "tfoot":
+            foot_trs.extend(child.find_all("tr", recursive=False))
+        elif name == "tr":
+            body_trs.append(child)
+
+    rows = []
+    for tr in header_trs + body_trs + foot_trs:
+        cells = [_clean_table_cell(c) for c in tr.find_all(["th", "td"], recursive=False)]
+        if any(cells):
+            rows.append(cells)
+
+    if not rows:
+        return ""
+
+    col_count = max(len(r) for r in rows)
+    if col_count == 0:
+        return ""
+
+    normalized = [r + [""] * (col_count - len(r)) for r in rows]
+    header = normalized[0]
+    separator = ["---"] * col_count
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(separator) + " |",
+    ]
+    for row in normalized[1:]:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
 async def extract_web_article(url: str, workspace_id: int | None = None) -> tuple[str, str]:
     """
     Scrapes a public web article or documentation page, cleans it of ads/navigation,
@@ -161,8 +210,21 @@ async def extract_web_article(url: str, workspace_id: int | None = None) -> tupl
 
     # Process block tags
     seen_texts = set()
-    for el in main_container.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "pre", "blockquote"]):
+    for el in main_container.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "pre", "blockquote", "table"]):
+        # Skip elements nested inside a table strictly within main_container so cell
+        # contents are not duplicated after the Markdown table, without skipping content
+        # wrapped by an outer layout table above main_container.
+        parent_table = el.find_parent("table")
+        if parent_table is not None and any(p is main_container for p in parent_table.parents):
+            continue
+
         tag_name = el.name.lower()
+        if tag_name == "table":
+            table_md = _html_table_to_markdown(el)
+            if table_md:
+                markdown_lines.append(f"\n{table_md}\n")
+            continue
+
         text = el.get_text(strip=True)
         if not text or len(text) < 3:
             continue

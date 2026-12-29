@@ -192,7 +192,7 @@ def test_delete_file_blocks_traversal_and_cross_workspace_delete(isolated_storag
     )
 
     client = _client_with_ws(workspace_id=1)
-    with patch("backend.database.vector_db.delete_vector_store_documents"):
+    with patch("backend.database.vector_db.delete_vector_store_sources"):
         resp_trav = client.delete("/ingestion/file", params={"filename": "../../secret.txt"})
         assert resp_trav.status_code in (400, 404), resp_trav.text
         assert secret.exists()
@@ -339,7 +339,7 @@ async def test_delete_conversation_guards_paths_and_cross_workspace_refs(isolate
 
     monkeypatch.setattr(database, "AsyncSessionLocal", fake_session_factory)
     monkeypatch.setattr(
-        "backend.database.vector_db.delete_vector_store_conversation",
+        "backend.database.vector_db.delete_vector_store_sources",
         MagicMock(),
     )
 
@@ -444,7 +444,7 @@ def test_delete_file_preserves_shared_intra_workspace_file_across_path_formats(i
     monkeypatch.setattr(ingestion_router, "is_storage_path_referenced_by_other_workspace", AsyncMock(return_value=False))
 
     client = _client_with_ws(workspace_id=1)
-    with patch("backend.database.vector_db.delete_vector_store_documents"):
+    with patch("backend.database.vector_db.delete_vector_store_sources"):
         # Case 1: legacy flat file referenced as bare "report.pdf" in conv 1, absolute path in conv 2.
         monkeypatch.setattr(ingestion_router, "get_document_paths_for_file", AsyncMock(return_value=["report.pdf"]))
         monkeypatch.setattr(ingestion_router, "get_document_paths_for_workspace", AsyncMock(return_value=[str(legacy_file)]))

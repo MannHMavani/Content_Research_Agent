@@ -188,6 +188,11 @@ function connectWebSocket() {
             } else if (data.type === "chunk") {
                 activeStreamText += data.text;
                 updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
+            } else if (data.type === "replace") {
+                if (activeStreamMessageId) {
+                    activeStreamText = data.text || "";
+                    updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
+                }
             } else if (data.type === "end") {
                 finalizeResearchStepper(activeStreamMessageId);
                 updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
@@ -2268,6 +2273,185 @@ function closeImageModal() {
     }, 300);
 }
 
+const VIDEO_MEDIA_EXTENSIONS = new Set([".mp4", ".mov", ".mkv", ".webm"]);
+let _mediaModalHideTimer = null;
+let _pendingMediaSeek = null;
+
+function clearPendingMediaSeek() {
+    if (_pendingMediaSeek) {
+        _pendingMediaSeek.el.removeEventListener("loadedmetadata", _pendingMediaSeek.handler);
+        _pendingMediaSeek = null;
+    }
+}
+
+function formatMediaTimestamp(seconds) {
+    const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
+}
+
+function parseMediaHref(mediaHref) {
+    if (typeof mediaHref !== "string") return null;
+    const trimmed = mediaHref.trim();
+    if (!trimmed || !/^media:\/\//i.test(trimmed)) return null;
+
+    const withoutScheme = trimmed.slice("media://".length);
+    const hashIndex = withoutScheme.indexOf("#");
+    const rawPath = hashIndex === -1 ? withoutScheme : withoutScheme.slice(0, hashIndex);
+    const fragment = hashIndex === -1 ? "" : withoutScheme.slice(hashIndex + 1);
+
+    if (!rawPath) return null;
+
+    let decodedPath;
+    try {
+        decodedPath = decodeURIComponent(rawPath);
+    } catch (e) {
+        return null;
+    }
+
+    if (/[\u0000-\u001f\u007f\\]/.test(rawPath) || /[\u0000-\u001f\u007f\\]/.test(decodedPath)) {
+        return null;
+    }
+    if (rawPath.startsWith("//") || decodedPath.startsWith("//") || rawPath.includes("//") || decodedPath.includes("//")) {
+        return null;
+    }
+
+    const rawSegments = rawPath.split("/");
+    const decodedSegments = decodedPath.split("/");
+    if (rawSegments.includes("..") || decodedSegments.includes("..")) {
+        return null;
+    }
+
+    let cleanPath = rawPath.startsWith("/") ? rawPath.slice(1) : rawPath;
+    while (cleanPath.startsWith("storage/")) {
+        cleanPath = cleanPath.slice("storage/".length);
+    }
+    if (!cleanPath || cleanPath.endsWith("/")) return null;
+
+    const compactPath = cleanPath.replace(/[\u0000-\u0020\u007f]+/g, "");
+    if (/^[a-z][a-z0-9+.-]*:/i.test(compactPath)) {
+        return null;
+    }
+
+    let decodedClean = decodedPath.startsWith("/") ? decodedPath.slice(1) : decodedPath;
+    while (decodedClean.startsWith("storage/")) {
+        decodedClean = decodedClean.slice("storage/".length);
+    }
+    if (!decodedClean || decodedClean.endsWith("/")) return null;
+    const compactDecoded = decodedClean.replace(/[\u0000-\u0020\u007f]+/g, "");
+    if (/^[a-z][a-z0-9+.-]*:/i.test(compactDecoded)) {
+        return null;
+    }
+
+    const resolvedUrl = sanitizeUrl("/storage/" + cleanPath);
+    if (!resolvedUrl || !resolvedUrl.startsWith("/storage/")) return null;
+
+    let startSeconds = 0;
+    if (fragment) {
+        const tMatch = fragment.match(/(?:^|[&,])t=([^&,]+)/i);
+        if (tMatch) {
+            const parsedTime = Number(tMatch[1].trim());
+            if (Number.isFinite(parsedTime) && parsedTime >= 0) {
+                startSeconds = parsedTime;
+            }
+        }
+    }
+
+    const filename = decodedClean.split("/").pop() || cleanPath.split("/").pop() || "";
+    if (!filename) return null;
+    const dotIndex = filename.lastIndexOf(".");
+    const ext = dotIndex !== -1 ? filename.slice(dotIndex).toLowerCase() : "";
+
+    return {
+        src: resolvedUrl,
+        filename: filename,
+        startSeconds: startSeconds,
+        isVideo: VIDEO_MEDIA_EXTENSIONS.has(ext)
+    };
+}
+
+function openMediaModal(mediaHref, label) {
+    const parsed = parseMediaHref(mediaHref);
+    if (!parsed) {
+        showToast("Invalid or unsafe media link.", "error");
+        return;
+    }
+
+    const modal = document.getElementById("media-modal");
+    const titleEl = document.getElementById("media-modal-title");
+    const timestampEl = document.getElementById("media-modal-timestamp");
+    const videoEl = document.getElementById("media-modal-video");
+    const audioEl = document.getElementById("media-modal-audio");
+    if (!modal || !videoEl || !audioEl) return;
+
+    if (_mediaModalHideTimer) {
+        clearTimeout(_mediaModalHideTimer);
+        _mediaModalHideTimer = null;
+    }
+    clearPendingMediaSeek();
+
+    if (titleEl) {
+        titleEl.textContent = parsed.filename || (label ? String(label).trim() : "") || "Media Clip";
+    }
+    if (timestampEl) {
+        timestampEl.textContent = formatMediaTimestamp(parsed.startSeconds);
+    }
+
+    const activeEl = parsed.isVideo ? videoEl : audioEl;
+    const inactiveEl = parsed.isVideo ? audioEl : videoEl;
+
+    inactiveEl.pause();
+    inactiveEl.removeAttribute("src");
+    inactiveEl.load();
+    inactiveEl.classList.add("hidden");
+
+    activeEl.pause();
+    activeEl.classList.remove("hidden");
+    activeEl.src = parsed.src;
+    if (parsed.startSeconds > 0) {
+        const seekHandler = () => {
+            _pendingMediaSeek = null;
+            try {
+                activeEl.currentTime = parsed.startSeconds;
+            } catch (e) {}
+        };
+        _pendingMediaSeek = { el: activeEl, handler: seekHandler };
+        activeEl.addEventListener("loadedmetadata", seekHandler, { once: true });
+    }
+    activeEl.load();
+    activeEl.play().catch(() => {});
+
+    modal.classList.remove("hidden");
+    setTimeout(() => {
+        modal.classList.remove("opacity-0");
+    }, 10);
+}
+
+function closeMediaModal() {
+    clearPendingMediaSeek();
+    const modal = document.getElementById("media-modal");
+    const videoEl = document.getElementById("media-modal-video");
+    const audioEl = document.getElementById("media-modal-audio");
+    [videoEl, audioEl].forEach((el) => {
+        if (!el) return;
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+    });
+    if (!modal) return;
+    modal.classList.add("opacity-0");
+    if (_mediaModalHideTimer) {
+        clearTimeout(_mediaModalHideTimer);
+    }
+    _mediaModalHideTimer = setTimeout(() => {
+        modal.classList.add("hidden");
+        _mediaModalHideTimer = null;
+    }, 300);
+}
+
 function appendMessage(role, text) {
     const history = document.getElementById("chat-history");
     const isBot = role === "bot";
@@ -2445,6 +2629,18 @@ document.addEventListener("DOMContentLoaded", () => {
             if (e.target && e.target.files && e.target.files.length > 0) {
                 handleFileUpload(e.target.files);
             }
+        });
+    }
+
+    const chatHistory = document.getElementById("chat-history");
+    if (chatHistory) {
+        chatHistory.addEventListener("click", (event) => {
+            const link = event.target && typeof event.target.closest === "function"
+                ? event.target.closest('a[href^="media://"]')
+                : null;
+            if (!link || !chatHistory.contains(link)) return;
+            event.preventDefault();
+            openMediaModal(link.getAttribute("href"), link.textContent);
         });
     }
 });
@@ -3002,9 +3198,17 @@ function askAgentAboutKgEntity() {
     }
 }
 
-// Global escape key listener to close KG modal
+// Global escape key listener to close open modals
 document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+        const mediaModal = document.getElementById("media-modal");
+        if (mediaModal && !mediaModal.classList.contains("hidden")) {
+            closeMediaModal();
+        }
+        const imageModal = document.getElementById("image-modal");
+        if (imageModal && !imageModal.classList.contains("hidden")) {
+            closeImageModal();
+        }
         const modal = document.getElementById("kg-modal");
         if (modal && !modal.classList.contains("hidden")) {
             closeKnowledgeGraphModal();

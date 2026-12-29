@@ -17,7 +17,7 @@ def parse_github_repo(url: str) -> tuple[str, str]:
     if not match:
         raise HTTPException(status_code=400, detail="Invalid GitHub URL. Format: https://github.com/owner/repository")
     owner = match.group(1)
-    repo = match.group(2).rstrip('.git')
+    repo = match.group(2).rstrip('/').removesuffix('.git')
     return owner, repo
 
 async def extract_github_repo_docs(url: str, workspace_id: int | None = None) -> tuple[str, str]:

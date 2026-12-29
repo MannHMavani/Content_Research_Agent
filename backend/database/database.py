@@ -6,10 +6,20 @@ from urllib.parse import unquote
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy import select, insert, update, delete, func, text, or_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import selectinload
 
 from backend.config.settings import settings
-from backend.database.models import User, Workspace, Conversation, Message, Document, KnowledgeGraph, DocumentTask
+from backend.database.models import (
+    User,
+    Workspace,
+    Conversation,
+    Message,
+    Document,
+    ConversationDocument,
+    KnowledgeGraph,
+    DocumentTask,
+)
 from backend.utils.file_paths import (
     get_workspace_frames_dir,
     get_workspace_upload_dir,
@@ -78,30 +88,61 @@ async def verify_conversation_owner(conversation_id: int, workspace_id: int) -> 
 
 async def delete_conversation(conversation_id: int, workspace_id: int):
     files_to_delete: list[str] = []
+    orphaned_sources: list[str] = []
     async with AsyncSessionLocal() as session:
-        # 1. Query all documents in this workspace to find ones associated with this conversation
+        # 1. Query all documents in this workspace and their conversation links
         stmt = select(Document).where(Document.workspace_id == workspace_id)
         result = await session.execute(stmt)
         docs = result.scalars().all()
 
+        all_doc_ids = [doc.id for doc in docs]
+        links_by_doc: dict[int, set[int]] = {}
+        if all_doc_ids:
+            links_res = await session.execute(
+                select(ConversationDocument.conversation_id, ConversationDocument.document_id).where(
+                    ConversationDocument.document_id.in_(all_doc_ids)
+                )
+            )
+            for link_conv_id, link_doc_id in links_res.all():
+                links_by_doc.setdefault(link_doc_id, set()).add(link_conv_id)
+
+        doc_ids_to_unlink = []
         doc_ids_to_delete = []
         files_to_check = set()
+        sources_to_check = set()
 
         for doc in docs:
             meta = doc.metadata_json or {}
-            if meta.get("conversation_id") == conversation_id:
-                doc_ids_to_delete.append(doc.id)
-                for key in ("source", "frame_path"):
-                    val = meta.get(key, "")
-                    if isinstance(val, str) and val:
-                        files_to_check.add(val)
+            doc_links = links_by_doc.get(doc.id)
+            if doc_links is not None:
+                if conversation_id not in doc_links:
+                    continue
+                doc_ids_to_unlink.append(doc.id)
+                if doc_links - {conversation_id}:
+                    continue
+            elif meta.get("conversation_id") != conversation_id:
+                continue
 
-        # 2. Check if files are used by other conversations in this workspace
-        if files_to_check:
-            other_docs = [d for d in docs if d.id not in doc_ids_to_delete]
+            doc_ids_to_delete.append(doc.id)
+            src = meta.get("source")
+            if isinstance(src, str) and src:
+                sources_to_check.add(src)
+            for key in ("source", "frame_path"):
+                val = meta.get(key, "")
+                if isinstance(val, str) and val:
+                    files_to_check.add(val)
+
+        # 2. Check if files and Chroma sources are used by other conversations in this workspace
+        if files_to_check or sources_to_check:
+            doc_ids_to_delete_set = set(doc_ids_to_delete)
+            other_docs = [d for d in docs if d.id not in doc_ids_to_delete_set]
             other_sources = set()
+            other_exact_sources = set()
             for od in other_docs:
                 m = od.metadata_json or {}
+                src = m.get("source")
+                if isinstance(src, str) and src:
+                    other_exact_sources.add(src)
                 for key in ("source", "frame_path"):
                     s = m.get(key, "")
                     if isinstance(s, str) and s:
@@ -113,7 +154,16 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
                 if file_target not in other_sources and file_name not in other_sources:
                     files_to_delete.append(file_target)
 
-        # 3. Delete Document records & their linked Knowledge Graph triplets
+            orphaned_sources = sorted(s for s in sources_to_check if s not in other_exact_sources)
+
+        # 3. Unlink join rows and delete orphaned Document records & their linked Knowledge Graph triplets
+        if doc_ids_to_unlink:
+            await session.execute(
+                delete(ConversationDocument).where(
+                    ConversationDocument.conversation_id == conversation_id,
+                    ConversationDocument.document_id.in_(doc_ids_to_unlink),
+                )
+            )
         if doc_ids_to_delete:
             await session.execute(delete(KnowledgeGraph).where(KnowledgeGraph.chunk_id.in_(doc_ids_to_delete)))
             await session.execute(delete(Document).where(Document.id.in_(doc_ids_to_delete)))
@@ -140,12 +190,13 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
         except OSError:
             logger.exception("Failed to remove physical file for conversation %s", conversation_id)
 
-    # 6. Clean up Chroma vector store for this conversation
-    try:
-        from backend.database.vector_db import delete_vector_store_conversation
-        delete_vector_store_conversation(conversation_id, workspace_id=workspace_id)
-    except Exception:
-        logger.exception("Failed to delete vector store records for conversation %s", conversation_id)
+    # 6. Clean up Chroma vector store entries only for orphaned document sources
+    if orphaned_sources:
+        try:
+            from backend.database.vector_db import delete_vector_store_sources
+            delete_vector_store_sources(orphaned_sources, workspace_id=workspace_id)
+        except Exception:
+            logger.exception("Failed to delete vector store records for conversation %s", conversation_id)
 
 
 async def rename_conversation(conversation_id: int, new_title: str, workspace_id: int):
@@ -173,8 +224,20 @@ async def get_messages(conversation_id: int, workspace_id: int) -> list:
         messages = result.scalars().all()
         return [{"id": m.id, "role": m.role, "content": m.content, "timestamp": m.timestamp} for m in messages]
 
-async def add_documents(documents, workspace_id: int) -> list:
+def _coerce_conversation_id(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
+async def add_documents(documents, workspace_id: int, conversation_id: int = None) -> list:
     inserted_ids = []
+    explicit_conv_id = _coerce_conversation_id(conversation_id)
     async with AsyncSessionLocal() as session:
         for doc in documents:
             content = doc.page_content
@@ -184,8 +247,169 @@ async def add_documents(documents, workspace_id: int) -> list:
             session.add(db_doc)
             await session.flush()
             inserted_ids.append(db_doc.id)
+
+            link_conv_id = explicit_conv_id
+            if link_conv_id is None and isinstance(metadata_json, dict):
+                link_conv_id = _coerce_conversation_id(metadata_json.get("conversation_id"))
+            if link_conv_id is not None:
+                session.add(ConversationDocument(conversation_id=link_conv_id, document_id=db_doc.id))
         await session.commit()
     return inserted_ids
+
+
+async def delete_documents_by_ids(doc_ids: list[int], workspace_id: int) -> int:
+    if not doc_ids:
+        return 0
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(
+            select(Document.id).where(
+                Document.workspace_id == workspace_id,
+                Document.id.in_(doc_ids),
+            )
+        )
+        owned_ids = list(res.scalars().all())
+        if not owned_ids:
+            return 0
+        await session.execute(delete(KnowledgeGraph).where(KnowledgeGraph.chunk_id.in_(owned_ids)))
+        await session.execute(
+            delete(Document).where(
+                Document.workspace_id == workspace_id,
+                Document.id.in_(owned_ids),
+            )
+        )
+        await session.commit()
+        return len(owned_ids)
+
+
+async def link_document_to_conversation(
+    workspace_id: int,
+    content_hash: str = None,
+    canonical_url: str = None,
+    filename: str = None,
+    target_conversation_id: int = None,
+) -> dict | None:
+    """Link existing workspace document chunks matching hash/url/filename into target_conversation_id."""
+    conv_id = _coerce_conversation_id(target_conversation_id)
+    if conv_id is None or not (content_hash or canonical_url or filename):
+        return None
+
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(
+            select(Document.id, Document.metadata_json).where(Document.workspace_id == workspace_id)
+        )
+        rows = [
+            (doc_id, metadata)
+            for doc_id, metadata in res.all()
+            if isinstance(metadata, dict)
+        ]
+
+        def _safe_basename(meta: dict) -> str:
+            source = meta.get("source")
+            return os.path.basename(source) if isinstance(source, str) else ""
+
+        matched_rows: list[tuple[int, dict]] = []
+        if content_hash:
+            matched_rows = [
+                (doc_id, meta) for doc_id, meta in rows
+                if meta.get("content_hash") == content_hash
+            ]
+        if not matched_rows and canonical_url:
+            matched_rows = [
+                (doc_id, meta) for doc_id, meta in rows
+                if meta.get("canonical_url") == canonical_url
+            ]
+        if not matched_rows and filename:
+            matched_rows = [
+                (doc_id, meta) for doc_id, meta in rows
+                if _safe_basename(meta) == filename
+                and not (content_hash and meta.get("content_hash") not in (None, content_hash))
+                and not (canonical_url and meta.get("canonical_url") not in (None, canonical_url))
+            ]
+
+        if not matched_rows:
+            return None
+
+        matching_doc_ids = [doc_id for doc_id, _ in matched_rows]
+        matching_source = (
+            next((b for _, meta in matched_rows if (b := _safe_basename(meta))), None)
+            or filename
+        )
+
+        existing_res = await session.execute(
+            select(ConversationDocument.document_id).where(
+                ConversationDocument.conversation_id == conv_id,
+                ConversationDocument.document_id.in_(matching_doc_ids),
+            )
+        )
+        existing_ids = set(existing_res.scalars().all())
+        missing_ids = [doc_id for doc_id in matching_doc_ids if doc_id not in existing_ids]
+
+        if missing_ids:
+            insert_stmt = (
+                pg_insert(ConversationDocument)
+                .values([
+                    {"conversation_id": conv_id, "document_id": doc_id}
+                    for doc_id in missing_ids
+                ])
+                .on_conflict_do_nothing(index_elements=["conversation_id", "document_id"])
+            )
+            await session.execute(insert_stmt)
+            await session.commit()
+
+        return {
+            "linked": True,
+            "filename": matching_source or filename or "document",
+            "chunks_count": len(matching_doc_ids),
+            "newly_linked": len(missing_ids),
+        }
+
+
+async def get_conversation_document_sources(workspace_id: int, conversation_id: int) -> list[str]:
+    """Return distinct metadata source values linked to conversation_id in workspace_id."""
+    conv_id = _coerce_conversation_id(conversation_id)
+    if conv_id is None:
+        return []
+
+    async with AsyncSessionLocal() as session:
+        stmt = (
+            select(Document.metadata_json)
+            .join(ConversationDocument, ConversationDocument.document_id == Document.id)
+            .where(
+                Document.workspace_id == workspace_id,
+                ConversationDocument.conversation_id == conv_id,
+            )
+        )
+        res = await session.execute(stmt)
+        sources: list[str] = []
+        seen: set[str] = set()
+        for meta in res.scalars():
+            if isinstance(meta, dict):
+                source = meta.get("source")
+                if isinstance(source, str) and source and source not in seen:
+                    seen.add(source)
+                    sources.append(source)
+
+        if sources:
+            return sources
+
+        # Fallback only for legacy rows that have not been backfilled into conversation_documents yet
+        fallback_stmt = (
+            select(Document.metadata_json)
+            .outerjoin(ConversationDocument, ConversationDocument.document_id == Document.id)
+            .where(
+                Document.workspace_id == workspace_id,
+                ConversationDocument.id.is_(None),
+            )
+        )
+        fallback_res = await session.execute(fallback_stmt)
+        for meta in fallback_res.scalars():
+            if isinstance(meta, dict) and meta.get("conversation_id") == conv_id:
+                source = meta.get("source")
+                if isinstance(source, str) and source and source not in seen:
+                    seen.add(source)
+                    sources.append(source)
+
+        return sources
 
 async def add_triplets(triplets: list, conversation_id: int, chunk_id: int = None):
     async with AsyncSessionLocal() as session:
@@ -216,37 +440,80 @@ async def search_knowledge_graph(query: str, conversation_id: int = None, worksp
         rows = result.scalars().all()
         return [f"({row.subject} --[{row.predicate}]--> {row.object_})" for row in rows]
 
-async def search_documents(query: str, workspace_id: int, limit: int = 5):
-    tokens = re.findall(r'\b\w+\b', query)
-    ts_query = " | ".join(tokens) if tokens else ""
+async def search_documents(query: str, workspace_id: int, limit: int = 5, conversation_id: int = None):
+    tokens = re.findall(r'\b\w+\b', query or "")
+    if not tokens:
+        return []
+    ts_query = " | ".join(tokens)
 
     async with AsyncSessionLocal() as session:
-        results = []
-        if ts_query:
+        stmt = (
+            select(Document, func.ts_rank_cd(Document.search_vector, func.to_tsquery('english', ts_query)).label('rank'))
+            .where(Document.workspace_id == workspace_id)
+            .where(Document.search_vector.op('@@')(func.to_tsquery('english', ts_query)))
+        )
+        if conversation_id is not None:
             stmt = (
-                select(Document, func.ts_rank_cd(Document.search_vector, func.to_tsquery('english', ts_query)).label('rank'))
-                .where(Document.workspace_id == workspace_id)
-                .where(Document.search_vector.op('@@')(func.to_tsquery('english', ts_query)))
-                .order_by(text('rank DESC'))
-                .limit(limit)
+                stmt.join(ConversationDocument, ConversationDocument.document_id == Document.id)
+                .where(ConversationDocument.conversation_id == conversation_id)
             )
-            try:
-                res = await session.execute(stmt)
-                for row in res:
-                    results.append((row.Document.content, row.Document.metadata_json))
-            except Exception as e:
-                print(f"TSQuery error: {e}")
+        stmt = stmt.order_by(text('rank DESC')).limit(limit)
 
-        if not results:
-            stmt = select(Document).where(Document.workspace_id == workspace_id).order_by(Document.id.desc()).limit(limit)
+        results = []
+        try:
             res = await session.execute(stmt)
-            for doc in res.scalars():
-                results.append((doc.content, doc.metadata_json))
+            for row in res:
+                results.append((row.Document.content, row.Document.metadata_json))
+        except Exception as e:
+            logger.warning("TSQuery error: %s", e)
+            return []
 
         return results
 
 async def delete_document_chunks(filename: str, workspace_id: int, conversation_id: int = None) -> int:
     async with AsyncSessionLocal() as session:
+        if conversation_id is not None:
+            stmt = (
+                select(Document)
+                .join(ConversationDocument, ConversationDocument.document_id == Document.id)
+                .where(
+                    Document.workspace_id == workspace_id,
+                    ConversationDocument.conversation_id == conversation_id,
+                )
+            )
+            result = await session.execute(stmt)
+            docs = result.scalars().all()
+
+            matched_ids = []
+            for doc in docs:
+                meta = doc.metadata_json or {}
+                source = meta.get("source", "")
+                if isinstance(source, str) and (os.path.basename(source) == filename or source == filename):
+                    matched_ids.append(doc.id)
+
+            if not matched_ids:
+                return 0
+
+            await session.execute(
+                delete(ConversationDocument).where(
+                    ConversationDocument.conversation_id == conversation_id,
+                    ConversationDocument.document_id.in_(matched_ids),
+                )
+            )
+            remaining_res = await session.execute(
+                select(ConversationDocument.document_id).where(
+                    ConversationDocument.document_id.in_(matched_ids),
+                    ConversationDocument.conversation_id != conversation_id,
+                )
+            )
+            still_linked_ids = set(remaining_res.scalars().all())
+            orphan_ids = [doc_id for doc_id in matched_ids if doc_id not in still_linked_ids]
+            if orphan_ids:
+                await session.execute(delete(KnowledgeGraph).where(KnowledgeGraph.chunk_id.in_(orphan_ids)))
+                await session.execute(delete(Document).where(Document.id.in_(orphan_ids)))
+            await session.commit()
+            return len(matched_ids)
+
         stmt = select(Document).where(Document.workspace_id == workspace_id)
         result = await session.execute(stmt)
         docs = result.scalars().all()
@@ -254,10 +521,8 @@ async def delete_document_chunks(filename: str, workspace_id: int, conversation_
         ids_to_delete = []
         for doc in docs:
             meta = doc.metadata_json or {}
-            if conversation_id is not None and meta.get("conversation_id") != conversation_id:
-                continue
             source = meta.get("source", "")
-            if os.path.basename(source) == filename or source == filename:
+            if isinstance(source, str) and (os.path.basename(source) == filename or source == filename):
                 ids_to_delete.append(doc.id)
 
         if ids_to_delete:
@@ -280,13 +545,21 @@ async def delete_all_documents(workspace_id: int):
 
 async def get_files_for_workspace(workspace_id: int, conversation_id: int = None) -> list:
     async with AsyncSessionLocal() as session:
-        stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
+        if conversation_id is not None:
+            stmt = (
+                select(Document.metadata_json)
+                .join(ConversationDocument, ConversationDocument.document_id == Document.id)
+                .where(
+                    Document.workspace_id == workspace_id,
+                    ConversationDocument.conversation_id == conversation_id,
+                )
+            )
+        else:
+            stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
         res = await session.execute(stmt)
         files = set()
         for metadata_json in res.scalars():
             if metadata_json:
-                if conversation_id is not None and metadata_json.get("conversation_id") != conversation_id:
-                    continue
                 source = metadata_json.get("source", "")
                 if source:
                     files.add(os.path.basename(source))
@@ -339,12 +612,20 @@ async def get_document_paths_for_file(
     paths: list[str] = []
     seen: set[str] = set()
     async with AsyncSessionLocal() as session:
-        stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
+        if conversation_id is not None:
+            stmt = (
+                select(Document.metadata_json)
+                .join(ConversationDocument, ConversationDocument.document_id == Document.id)
+                .where(
+                    Document.workspace_id == workspace_id,
+                    ConversationDocument.conversation_id == conversation_id,
+                )
+            )
+        else:
+            stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
         res = await session.execute(stmt)
         for meta in res.scalars():
             if not isinstance(meta, dict):
-                continue
-            if conversation_id is not None and meta.get("conversation_id") != conversation_id:
                 continue
             source = meta.get("source", "")
             if not isinstance(source, str):

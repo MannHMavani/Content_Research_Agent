@@ -24,6 +24,7 @@ class AgentState(TypedDict):
         conversation_id (int): ID of the active conversation.
         workspace_id (int): ID of the active workspace.
         needs_search (bool): Flag indicating if fallback web search is needed.
+        forced_mode (str): Optional explicit mode override bypassing router heuristics/LLM.
 
         is_deep_research (bool): Toggle for autonomous multi-hop research mode.
         sub_questions (List[str]): Deconstructed sub-questions being investigated.
@@ -47,6 +48,8 @@ class AgentState(TypedDict):
     workspace_id: int
 
     needs_search: bool
+
+    forced_mode: NotRequired[str]
 
     # Deep Research Extensions
     is_deep_research: NotRequired[bool]
