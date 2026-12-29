@@ -650,3 +650,36 @@ async def test_link_document_to_conversation_priority_matching_and_non_string_so
         "chunks_count": 2,
         "newly_linked": 2,
     }
+
+    # Conflicting content_hash must NOT fall back to matching an unrelated doc by filename
+    conflict_rows = [
+        (301, {"source": "/uploads/ws_1/slot_b/report.pdf", "content_hash": "hash_b", "conversation_id": 1}),
+        (302, {"source": "/uploads/ws_1/slot_c/page.txt", "canonical_url": "https://b.example/post", "conversation_id": 1}),
+    ]
+
+    class _ConflictSession(AsyncMock):
+        async def execute(self, stmt):
+            sql = _compile_pg(stmt)
+            if sql.startswith("SELECT documents.id, documents.metadata_json"):
+                return _make_result(rows=conflict_rows)
+            raise AssertionError(f"Should not query links or insert on conflict: {sql}")
+
+    monkeypatch.setattr(database, "AsyncSessionLocal", _session_factory_from(_ConflictSession()))
+    assert (
+        await database.link_document_to_conversation(
+            workspace_id=1,
+            content_hash="hash_a",
+            filename="report.pdf",
+            target_conversation_id=2,
+        )
+        is None
+    )
+    assert (
+        await database.link_document_to_conversation(
+            workspace_id=1,
+            canonical_url="https://a.example/post",
+            filename="page.txt",
+            target_conversation_id=2,
+        )
+        is None
+    )

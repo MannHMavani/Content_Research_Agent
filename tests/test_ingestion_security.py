@@ -339,7 +339,7 @@ async def test_delete_conversation_guards_paths_and_cross_workspace_refs(isolate
 
     monkeypatch.setattr(database, "AsyncSessionLocal", fake_session_factory)
     monkeypatch.setattr(
-        "backend.database.vector_db.delete_vector_store_conversation",
+        "backend.database.vector_db.delete_vector_store_sources",
         MagicMock(),
     )
 

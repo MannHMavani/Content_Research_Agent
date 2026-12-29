@@ -322,6 +322,8 @@ async def link_document_to_conversation(
             matched_rows = [
                 (doc_id, meta) for doc_id, meta in rows
                 if _safe_basename(meta) == filename
+                and not (content_hash and meta.get("content_hash") not in (None, content_hash))
+                and not (canonical_url and meta.get("canonical_url") not in (None, canonical_url))
             ]
 
         if not matched_rows:
