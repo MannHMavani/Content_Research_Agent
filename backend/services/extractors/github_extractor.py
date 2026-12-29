@@ -5,6 +5,7 @@ import base64
 import httpx
 from fastapi import HTTPException
 from backend.config.settings import settings
+from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_filename
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
@@ -17,7 +18,7 @@ def parse_github_repo(url: str) -> tuple[str, str]:
     repo = match.group(2).rstrip('.git')
     return owner, repo
 
-async def extract_github_repo_docs(url: str) -> tuple[str, str]:
+async def extract_github_repo_docs(url: str, workspace_id: int | None = None) -> tuple[str, str]:
     """
     Ingests a public GitHub repository by extracting its metadata, README,
     file structure tree, and core documentation files into a consolidated Markdown document.
@@ -138,8 +139,12 @@ async def extract_github_repo_docs(url: str) -> tuple[str, str]:
     timestamp = int(time.time())
     clean_filename = f"github_{owner}_{repo}_{timestamp}.md"
 
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
+    if workspace_id is not None:
+        clean_filename, file_path = allocate_workspace_upload_path(workspace_id, clean_filename)
+    else:
+        clean_filename = sanitize_filename(clean_filename)
+        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+        file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
 
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(markdown_doc)

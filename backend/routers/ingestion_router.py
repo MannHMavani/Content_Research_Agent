@@ -1,18 +1,21 @@
 import os
-import shutil
 import time
 import json
 import logging
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Path, Depends, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from typing import Optional
-from backend.config.settings import settings
 from backend.schemas.api_models import (
     PasteRequest,
     UrlIngestRequest,
     YouTubeIngestRequest,
     GitHubIngestRequest,
     StandardResponse
+)
+from backend.utils.file_paths import (
+    allocate_workspace_upload_path,
+    get_workspace_upload_dir,
+    sanitize_filename,
 )
 from backend.utils.responses import success_response
 from backend.services.ingestion import process_document, process_document_background, reset_database
@@ -23,9 +26,13 @@ from backend.services.extractors.youtube_extractor import extract_youtube_transc
 from backend.services.extractors.github_extractor import extract_github_repo_docs
 from backend.utils.dependencies import get_current_user
 from backend.database.database import (
+    _resolve_workspace_deletable_path,
     verify_conversation_owner,
     delete_document_chunks,
+    get_document_paths_for_file,
+    get_document_paths_for_workspace,
     get_files_for_workspace,
+    is_storage_path_referenced_by_other_workspace,
     create_document_task,
     get_document_task,
     check_content_duplicate
@@ -37,6 +44,7 @@ logger = logging.getLogger(__name__)
 # Upload validation constants
 # ---------------------------------------------------------------------------
 MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024  # 100 MB hard limit per upload
+_UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MB streaming read chunk
 
 ALLOWED_EXTENSIONS = {
     # Documents
@@ -64,14 +72,36 @@ def get_workspace_id(current_user: dict) -> int:
     return int(workspace_id)
 
 
-def _validate_upload(file: UploadFile) -> None:
+def _cleanup_uploaded_file(file_path: str, workspace_id: int) -> None:
+    """Remove a temporary uploaded file and its empty slot directory inside the workspace."""
+    if os.path.exists(file_path):
+        try:
+            os.remove(file_path)
+        except OSError:
+            logger.exception("Failed to clean up uploaded file")
+    real_ws_dir = os.path.realpath(get_workspace_upload_dir(workspace_id))
+    slot_dir = os.path.realpath(os.path.dirname(file_path))
+    try:
+        if (
+            os.path.commonpath([real_ws_dir, slot_dir]) == real_ws_dir
+            and slot_dir != real_ws_dir
+            and os.path.isdir(slot_dir)
+            and not os.listdir(slot_dir)
+        ):
+            os.rmdir(slot_dir)
+    except (ValueError, OSError):
+        pass
+
+
+def _validate_upload(file: UploadFile, safe_filename: str | None = None) -> None:
     """
     Validates uploaded file extension and size before writing to disk.
 
     Raises HTTPException 400 for unsupported types or files exceeding the
     size limit, preventing storage of unprocessable or oversized payloads.
     """
-    ext = os.path.splitext(file.filename or "")[1].lower()
+    target_name = safe_filename if safe_filename is not None else (file.filename or "")
+    ext = os.path.splitext(target_name)[1].lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
@@ -107,40 +137,51 @@ async def upload_file(
     if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
-    # Validate before writing anything to disk.
-    _validate_upload(file)
+    # Sanitize and validate before creating any directory or writing bytes to disk.
+    raw_name = file.filename or "upload"
+    candidate_name = sanitize_filename(raw_name, fallback="upload")
+    _validate_upload(file, safe_filename=candidate_name)
 
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(settings.UPLOAD_DIR, file.filename)
+    safe_filename, file_path = allocate_workspace_upload_path(workspace_id, raw_name)
 
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-
-    # Post-write size guard (catches cases where Content-Length was absent).
-    actual_size = os.path.getsize(file_path)
-    if actual_size > MAX_FILE_SIZE_BYTES:
-        os.remove(file_path)
-        raise HTTPException(
-            status_code=413,
-            detail=f"File exceeds the maximum allowed size of "
-                   f"{MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
-        )
+    # Stream in 1 MB chunks and abort immediately if size exceeds limit.
+    total_bytes = 0
+    try:
+        with open(file_path, "wb") as buffer:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_FILE_SIZE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the maximum allowed size of "
+                               f"{MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
+                    )
+                buffer.write(chunk)
+    except HTTPException:
+        _cleanup_uploaded_file(file_path, workspace_id)
+        raise
+    except Exception:
+        _cleanup_uploaded_file(file_path, workspace_id)
+        logger.exception("Failed to write uploaded file for workspace %s", workspace_id)
+        raise HTTPException(status_code=500, detail="Failed to store uploaded file.")
 
     # Content Deduplication Pre-Check (SHA-256)
     file_hash = compute_file_sha256(file_path)
     duplicate = await check_content_duplicate(
         workspace_id=workspace_id,
         content_hash=file_hash,
-        filename=file.filename,
+        filename=safe_filename,
         conversation_id=conversation_id
     )
     if duplicate:
         # Reclaim temporary disk storage
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        logger.info(f"Duplicate file detected: '{file.filename}' matches existing '{duplicate['filename']}'. Short-circuiting.")
+        _cleanup_uploaded_file(file_path, workspace_id)
+        logger.info("Duplicate file detected: '%s' matches existing '%s'. Short-circuiting.", safe_filename, duplicate["filename"])
         return success_response(
-            message=f"'{file.filename}' is already indexed in this workspace — reused existing embeddings (0 tokens used).",
+            message=f"'{safe_filename}' is already indexed in this workspace — reused existing embeddings (0 tokens used).",
             data={
                 "already_indexed": True,
                 "filename": duplicate["filename"],
@@ -150,7 +191,7 @@ async def upload_file(
         )
 
     try:
-        task_id = await create_document_task(workspace_id, file.filename, conversation_id=conversation_id)
+        task_id = await create_document_task(workspace_id, safe_filename, conversation_id=conversation_id)
         background_tasks.add_task(
             process_document_background,
             task_id,
@@ -158,19 +199,18 @@ async def upload_file(
             workspace_id,
             conversation_id
         )
-        logger.info("File upload accepted", extra={"filename": file.filename, "workspace_id": workspace_id})
+        logger.info("File upload accepted", extra={"filename": safe_filename, "workspace_id": workspace_id})
         return success_response(
             message="File upload accepted and processing in background",
             data={
                 "task_id": task_id,
-                "filename": file.filename,
+                "filename": safe_filename,
                 "status": "PENDING"
             }
         )
-    except Exception as e:
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        logger.exception("Failed to enqueue upload task for %s", file.filename)
+    except Exception:
+        _cleanup_uploaded_file(file_path, workspace_id)
+        logger.exception("Failed to enqueue upload task for %s", safe_filename)
         raise HTTPException(status_code=500, detail="Failed to enqueue file for processing.")
 
 @router.post("/paste", response_model=StandardResponse)
@@ -209,10 +249,8 @@ async def paste_content(
         )
 
     timestamp = int(time.time())
-    base_name = request.filename if request.filename else "pasted_content"
-    clean_filename = f"{base_name}_{timestamp}.txt"
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
+    base_name = sanitize_filename(request.filename, fallback="pasted_content")
+    clean_filename, file_path = allocate_workspace_upload_path(workspace_id, f"{base_name}_{timestamp}.txt")
 
     try:
         with open(file_path, "w", encoding="utf-8") as f:
@@ -234,10 +272,10 @@ async def paste_content(
                 "status": "PENDING"
             }
         )
-    except Exception as e:
-        if os.path.exists(file_path): 
-            os.remove(file_path)
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        _cleanup_uploaded_file(file_path, workspace_id)
+        logger.exception("Failed to enqueue pasted content for workspace %s", workspace_id)
+        raise HTTPException(status_code=500, detail="Failed to enqueue pasted content for processing.")
 
 @router.post("/url", response_model=StandardResponse)
 async def ingest_url(
@@ -270,7 +308,7 @@ async def ingest_url(
             }
         )
 
-    clean_filename, file_path = await extract_web_article(request.url)
+    clean_filename, file_path = await extract_web_article(request.url, workspace_id=workspace_id)
     try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
@@ -325,7 +363,7 @@ async def ingest_youtube(
             }
         )
 
-    clean_filename, file_path = await extract_youtube_transcript(request.url)
+    clean_filename, file_path = await extract_youtube_transcript(request.url, workspace_id=workspace_id)
     try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
@@ -380,7 +418,7 @@ async def ingest_github(
             }
         )
 
-    clean_filename, file_path = await extract_github_repo_docs(request.url)
+    clean_filename, file_path = await extract_github_repo_docs(request.url, workspace_id=workspace_id)
     try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
@@ -476,8 +514,9 @@ async def reset_database_router(conversation_id: Optional[int] = None, current_u
     try:
         await reset_database(workspace_id)
         return success_response(message="Database reset complete")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Failed to reset workspace %s", workspace_id)
+        raise HTTPException(status_code=500, detail="Failed to reset workspace database.")
 
 @router.delete("/file", response_model=StandardResponse)
 async def delete_file(filename: str, conversation_id: Optional[int] = None, current_user: dict = Depends(get_current_user)):
@@ -488,31 +527,75 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
     if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
-    if not filename.strip():
+    if not filename or not filename.strip():
         raise HTTPException(status_code=400, detail="Filename cannot be empty")
-    
-    # 1. Physical file delete
-    file_path = os.path.join(settings.UPLOAD_DIR, filename)
-    physical_deleted = False
-    if os.path.exists(file_path):
-        try:
-            os.remove(file_path)
-            physical_deleted = True
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to delete file physically: {str(e)}")
-            
-    # 2. Database chunks delete
+
+    if (
+        "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+        or ".." in filename
+        or sanitize_filename(filename, fallback="") != filename
+    ):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    # 1. Resolve workspace-owned document paths before deleting DB records
+    try:
+        owned_paths = await get_document_paths_for_file(
+            filename,
+            workspace_id=workspace_id,
+            conversation_id=conversation_id,
+        )
+    except Exception:
+        logger.exception("Failed to look up document paths for workspace %s", workspace_id)
+        raise HTTPException(status_code=500, detail="Failed to remove document records.")
+
+    # 2. Database chunks and vector store delete
     try:
         chunks_deleted = await delete_document_chunks(filename, workspace_id=workspace_id, conversation_id=conversation_id)
-        # Also clean vector store
         from backend.database.vector_db import delete_vector_store_documents
         delete_vector_store_documents(filename, workspace_id=workspace_id, conversation_id=conversation_id)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to remove database records: {str(e)}")
-        
+    except Exception:
+        logger.exception("Failed to remove database records for workspace %s", workspace_id)
+        raise HTTPException(status_code=500, detail="Failed to remove document records.")
+
+    if not owned_paths and chunks_deleted == 0:
+        raise HTTPException(status_code=404, detail="File not found in active workspace")
+
+    # 3. Physically delete only resolved paths owned by this workspace (or unshared legacy flat files)
+    remaining_ws_paths: set[str] = set()
+    if conversation_id is not None and owned_paths:
+        try:
+            remaining_ws_paths = set(await get_document_paths_for_workspace(workspace_id))
+        except Exception:
+            logger.exception("Failed to check remaining workspace paths for workspace %s", workspace_id)
+            raise HTTPException(status_code=500, detail="Failed to delete file physically.")
+
+    physical_deleted = False
+    for raw_path in owned_paths:
+        if raw_path in remaining_ws_paths:
+            continue
+        resolved_info = _resolve_workspace_deletable_path(raw_path, workspace_id)
+        if resolved_info is None:
+            continue
+        resolved_path, is_scoped = resolved_info
+        if not is_scoped and await is_storage_path_referenced_by_other_workspace(
+            raw_path,
+            exclude_workspace_id=workspace_id,
+        ):
+            continue
+        try:
+            os.remove(resolved_path)
+            if is_scoped:
+                _cleanup_uploaded_file(resolved_path, workspace_id)
+            physical_deleted = True
+        except OSError:
+            logger.exception("Failed to delete file physically for workspace %s", workspace_id)
+            raise HTTPException(status_code=500, detail="Failed to delete file physically.")
+
     if not physical_deleted and chunks_deleted == 0:
         raise HTTPException(status_code=404, detail="File not found in active workspace")
-        
+
     return success_response(
         message=f"Successfully removed {filename} from workspace",
         data={

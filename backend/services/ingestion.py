@@ -1,10 +1,19 @@
+import logging
 import os
 import shutil
 import asyncio
+from fastapi import HTTPException
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores.utils import filter_complex_metadata
 from backend.database.database import add_documents, add_triplets
 from backend.config.settings import settings
+from backend.utils.file_paths import (
+    get_workspace_frames_dir,
+    get_workspace_upload_dir,
+    resolve_within_directory,
+)
+
+logger = logging.getLogger(__name__)
 
 def get_loader_for_file(file_path: str):
     ext = os.path.splitext(file_path)[1].lower()
@@ -330,31 +339,74 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
 
     return len(splits)
 
-async def reset_database(workspace_id: int):
-    print("Resetting database...")
+def _safe_remove_workspace_dir(ws_dir: str, parent_dir: str) -> None:
+    """Remove `ws_dir` only if it is a real directory directly inside `parent_dir`."""
+    if not os.path.lexists(ws_dir) or os.path.islink(ws_dir):
+        return
+    folder_name = os.path.basename(ws_dir)
+    real_parent = os.path.realpath(parent_dir)
+    expected_path = os.path.join(real_parent, folder_name)
     try:
-        # Physical cleanup
-        if os.path.exists(settings.UPLOAD_DIR):
-            shutil.rmtree(settings.UPLOAD_DIR)
-        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+        resolved = resolve_within_directory(parent_dir, folder_name)
+    except HTTPException:
+        logger.warning("Refused to remove unsafe workspace directory path")
+        return
+    if resolved != expected_path or not os.path.isdir(resolved):
+        return
+    shutil.rmtree(resolved)
 
-        # Database cleanup
-        from backend.database.database import delete_all_documents
-        await delete_all_documents(workspace_id)
-        print("Cleared documents table.")
-        
-        # Vector store cleanup
-        try:
-            from backend.database.vector_db import delete_all_vector_store_documents
-            delete_all_vector_store_documents(workspace_id)
-            print("Cleared vector store.")
-        except Exception as e:
-            print(f"Failed to clear vector store: {e}")
-        
-    except Exception as e:
-        print(f"Warning during DB reset: {e}")
 
-    print("Database reset complete")
+async def reset_database(workspace_id: int):
+    logger.info("Resetting workspace %s data", workspace_id)
+    from backend.database.database import (
+        _resolve_workspace_deletable_path,
+        delete_all_documents,
+        get_document_paths_for_workspace,
+        is_storage_path_referenced_by_other_workspace,
+    )
+
+    ws_upload_dir = get_workspace_upload_dir(workspace_id)
+    ws_frames_dir = get_workspace_frames_dir(workspace_id)
+    frames_root = os.path.join(settings.STORAGE_DIR, "extracted_frames")
+
+    # Collect workspace paths before deleting DB rows so legacy flat files can be checked.
+    workspace_paths = await get_document_paths_for_workspace(workspace_id)
+
+    # Physical cleanup scoped strictly to the target workspace directories.
+    _safe_remove_workspace_dir(ws_upload_dir, settings.UPLOAD_DIR)
+    _safe_remove_workspace_dir(ws_frames_dir, frames_root)
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+
+    # Database cleanup
+    await delete_all_documents(workspace_id)
+    logger.info("Cleared documents table for workspace %s", workspace_id)
+
+    # Vector store cleanup
+    try:
+        from backend.database.vector_db import delete_all_vector_store_documents
+        delete_all_vector_store_documents(workspace_id)
+        logger.info("Cleared vector store for workspace %s", workspace_id)
+    except Exception:
+        logger.exception("Failed to clear vector store for workspace %s", workspace_id)
+
+    # Delete legacy flat files outside ws_{workspace_id}/ only when unreferenced by other workspaces.
+    for raw_path in workspace_paths:
+        resolved_info = _resolve_workspace_deletable_path(raw_path, workspace_id)
+        if resolved_info is None:
+            continue
+        resolved_path, is_scoped = resolved_info
+        if is_scoped:
+            continue
+        if not await is_storage_path_referenced_by_other_workspace(
+            raw_path,
+            exclude_workspace_id=workspace_id,
+        ):
+            try:
+                os.remove(resolved_path)
+            except OSError:
+                logger.exception("Failed to remove unshared legacy file during reset for workspace %s", workspace_id)
+
+    logger.info("Database reset complete for workspace %s", workspace_id)
 
 
 async def process_document_background(task_id: int, file_path: str, workspace_id: int, conversation_id: int = None):

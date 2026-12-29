@@ -5,6 +5,7 @@ import tempfile
 import httpx
 from fastapi import HTTPException
 from backend.config.settings import settings
+from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_filename
 
 def extract_youtube_video_id(url: str) -> str:
     """Extracts 11-character video ID from various YouTube URL formats."""
@@ -44,7 +45,7 @@ async def fetch_youtube_metadata(video_id: str) -> dict:
         pass
     return {"title": f"YouTube Video ({video_id})", "author": "Unknown Creator"}
 
-async def extract_youtube_transcript(url: str) -> tuple[str, str]:
+async def extract_youtube_transcript(url: str, workspace_id: int | None = None) -> tuple[str, str]:
     """
     Extracts transcript from a YouTube video URL using official captions or audio transcription fallback.
     Returns: (clean_filename, file_path)
@@ -183,8 +184,12 @@ async def extract_youtube_transcript(url: str) -> tuple[str, str]:
     timestamp = int(time.time())
     clean_filename = f"youtube_{video_id}_{safe_slug}_{timestamp}.md"
 
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
+    if workspace_id is not None:
+        clean_filename, file_path = allocate_workspace_upload_path(workspace_id, clean_filename)
+    else:
+        clean_filename = sanitize_filename(clean_filename)
+        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+        file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
 
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(markdown_doc)

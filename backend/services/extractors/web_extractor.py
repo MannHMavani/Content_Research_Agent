@@ -6,11 +6,12 @@ import httpx
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
 from backend.config.settings import settings
+from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_filename
 from backend.utils.ssrf_guard import validate_public_url
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
-async def extract_web_article(url: str) -> tuple[str, str]:
+async def extract_web_article(url: str, workspace_id: int | None = None) -> tuple[str, str]:
     """
     Scrapes a public web article or documentation page, cleans it of ads/navigation,
     converts it to structured Markdown, and writes it to the uploads directory.
@@ -138,8 +139,12 @@ async def extract_web_article(url: str) -> tuple[str, str]:
     timestamp = int(time.time())
     clean_filename = f"web_{clean_domain}_{safe_slug}_{timestamp}.md"
 
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
+    if workspace_id is not None:
+        clean_filename, file_path = allocate_workspace_upload_path(workspace_id, clean_filename)
+    else:
+        clean_filename = sanitize_filename(clean_filename)
+        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+        file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
 
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(full_markdown)
