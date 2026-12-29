@@ -294,6 +294,15 @@ async def link_document_to_conversation(
         return None
 
     async with AsyncSessionLocal() as session:
+        owner_res = await session.execute(
+            select(Conversation.id).where(
+                Conversation.id == conv_id,
+                Conversation.workspace_id == workspace_id,
+            )
+        )
+        if owner_res.scalar_one_or_none() is None:
+            return None
+
         res = await session.execute(
             select(Document.id, Document.metadata_json).where(Document.workspace_id == workspace_id)
         )
@@ -344,6 +353,7 @@ async def link_document_to_conversation(
         existing_ids = set(existing_res.scalars().all())
         missing_ids = [doc_id for doc_id in matching_doc_ids if doc_id not in existing_ids]
 
+        newly_linked = 0
         if missing_ids:
             insert_stmt = (
                 pg_insert(ConversationDocument)
@@ -353,14 +363,16 @@ async def link_document_to_conversation(
                 ])
                 .on_conflict_do_nothing(index_elements=["conversation_id", "document_id"])
             )
-            await session.execute(insert_stmt)
+            insert_res = await session.execute(insert_stmt)
             await session.commit()
+            rowcount = getattr(insert_res, "rowcount", None)
+            newly_linked = rowcount if isinstance(rowcount, int) and rowcount >= 0 else len(missing_ids)
 
         return {
             "linked": True,
             "filename": matching_source or filename or "document",
             "chunks_count": len(matching_doc_ids),
-            "newly_linked": len(missing_ids),
+            "newly_linked": newly_linked,
         }
 
 
@@ -403,7 +415,7 @@ async def get_conversation_document_sources(workspace_id: int, conversation_id: 
         )
         fallback_res = await session.execute(fallback_stmt)
         for meta in fallback_res.scalars():
-            if isinstance(meta, dict) and meta.get("conversation_id") == conv_id:
+            if isinstance(meta, dict) and _coerce_conversation_id(meta.get("conversation_id")) == conv_id:
                 source = meta.get("source")
                 if isinstance(source, str) and source and source not in seen:
                     seen.add(source)
@@ -841,37 +853,42 @@ async def check_content_duplicate(
     async with AsyncSessionLocal() as session:
         stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
         res = await session.execute(stmt)
-        
-        matching_chunks = 0
-        matching_source = None
-        matching_conv_id = None
+        rows = [metadata for metadata in res.scalars() if isinstance(metadata, dict)]
 
-        for metadata in res.scalars():
-            if not metadata or not isinstance(metadata, dict):
-                continue
-            
-            doc_conv_id = metadata.get("conversation_id")
-            
-            matched = False
-            if content_hash and metadata.get("content_hash") == content_hash:
-                matched = True
-            elif canonical_url and metadata.get("canonical_url") == canonical_url:
-                matched = True
-            elif filename and os.path.basename(metadata.get("source", "")) == filename:
-                if conversation_id is None or doc_conv_id == conversation_id:
-                    matched = True
+        def _safe_basename(meta: dict) -> str:
+            source = meta.get("source")
+            return os.path.basename(source) if isinstance(source, str) else ""
 
-            if matched:
-                matching_chunks += 1
-                if not matching_source:
-                    matching_source = os.path.basename(metadata.get("source", "")) or filename
-                    matching_conv_id = doc_conv_id
+        matched_rows: list[dict] = []
+        if content_hash:
+            matched_rows = [
+                meta for meta in rows
+                if meta.get("content_hash") == content_hash
+            ]
+        if not matched_rows and canonical_url:
+            matched_rows = [
+                meta for meta in rows
+                if meta.get("canonical_url") == canonical_url
+            ]
+        if not matched_rows and filename:
+            matched_rows = [
+                meta for meta in rows
+                if _safe_basename(meta) == filename
+                and (conversation_id is None or _coerce_conversation_id(meta.get("conversation_id")) == _coerce_conversation_id(conversation_id))
+                and not (content_hash and meta.get("content_hash") not in (None, content_hash))
+                and not (canonical_url and meta.get("canonical_url") not in (None, canonical_url))
+            ]
 
-        if matching_chunks > 0:
+        if matched_rows:
+            matching_source = (
+                next((b for meta in matched_rows if (b := _safe_basename(meta))), None)
+                or filename
+            )
+            matching_conv_id = matched_rows[0].get("conversation_id")
             return {
                 "duplicate": True,
                 "filename": matching_source or filename or "document",
-                "chunks_count": matching_chunks,
+                "chunks_count": len(matched_rows),
                 "conversation_id": matching_conv_id
             }
 

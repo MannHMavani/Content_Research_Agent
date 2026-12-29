@@ -23,8 +23,9 @@ class _FakeScalars(list):
         return list(self)
 
 
-def _make_result(scalars=None, rows=None):
+def _make_result(scalars=None, rows=None, scalar=None):
     res = MagicMock()
+    res.scalar_one_or_none.return_value = scalar
     if scalars is not None:
         res.scalars.return_value = _FakeScalars(scalars)
     else:
@@ -308,6 +309,8 @@ async def test_link_document_to_conversation_idempotent(monkeypatch):
     class _LinkSession(AsyncMock):
         async def execute(self, stmt):
             sql = _compile_pg(stmt)
+            if sql.startswith("SELECT conversations.id"):
+                return _make_result(scalar=2)
             if sql.startswith("SELECT documents.id, documents.metadata_json"):
                 return _make_result(rows=docs_rows)
             if sql.startswith("SELECT conversation_documents.document_id"):
@@ -627,6 +630,8 @@ async def test_link_document_to_conversation_priority_matching_and_non_string_so
     class _PrioritySession(AsyncMock):
         async def execute(self, stmt):
             sql = _compile_pg(stmt)
+            if sql.startswith("SELECT conversations.id"):
+                return _make_result(scalar=2)
             if sql.startswith("SELECT documents.id, documents.metadata_json"):
                 return _make_result(rows=docs_rows)
             if sql.startswith("SELECT conversation_documents.document_id"):
@@ -689,6 +694,8 @@ async def test_link_document_to_conversation_priority_matching_and_non_string_so
     class _ConflictSession(AsyncMock):
         async def execute(self, stmt):
             sql = _compile_pg(stmt)
+            if sql.startswith("SELECT conversations.id"):
+                return _make_result(scalar=2)
             if sql.startswith("SELECT documents.id, documents.metadata_json"):
                 return _make_result(rows=conflict_rows)
             raise AssertionError(f"Should not query links or insert on conflict: {sql}")

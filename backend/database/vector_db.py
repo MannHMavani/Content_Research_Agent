@@ -92,26 +92,30 @@ def delete_vector_store_documents(filename: str, workspace_id: int = None, conve
         collection_name = f"workspace_{workspace_id}" if workspace_id is not None else "global_docs"
         try:
             collection = client.get_collection(collection_name)
-        except Exception:
-            return
+        except Exception as e:
+            if _is_missing_collection_error(e):
+                return
+            raise
 
-        # Fetch records to match exact basename or path
-        results = collection.get()
+        # Filter at Chroma layer when conversation_id is provided instead of scanning the entire collection
+        get_kwargs = {"include": ["metadatas"]}
+        if conversation_id is not None:
+            get_kwargs["where"] = {"conversation_id": conversation_id}
+        results = collection.get(**get_kwargs)
         ids_to_delete = []
-        
-        for i, meta in enumerate(results.get("metadatas", [])):
-            if not meta:
+
+        for i, meta in enumerate(results.get("metadatas") or []):
+            if not isinstance(meta, dict):
                 continue
-            if conversation_id is not None and meta.get("conversation_id") != conversation_id:
-                continue
-            source = meta.get("source", "")
-            if os.path.basename(source) == filename or source == filename:
+            source = meta.get("source")
+            if isinstance(source, str) and (os.path.basename(source) == filename or source == filename):
                 ids_to_delete.append(results["ids"][i])
-                
+
         if ids_to_delete:
             collection.delete(ids=ids_to_delete)
-    except Exception as e:
-        print(f"Error deleting vector store documents: {e}")
+    except Exception:
+        logger.exception("Error deleting vector store documents for workspace %s", workspace_id)
+        raise
 
 def delete_vector_store_conversation(conversation_id: int, workspace_id: int = None):
     """
@@ -122,11 +126,14 @@ def delete_vector_store_conversation(conversation_id: int, workspace_id: int = N
         collection_name = f"workspace_{workspace_id}" if workspace_id is not None else "global_docs"
         try:
             collection = client.get_collection(collection_name)
-        except Exception:
-            return
+        except Exception as e:
+            if _is_missing_collection_error(e):
+                return
+            raise
         collection.delete(where={"conversation_id": conversation_id})
-    except Exception as e:
-        print(f"Error deleting vector store conversation: {e}")
+    except Exception:
+        logger.exception("Error deleting vector store conversation %s for workspace %s", conversation_id, workspace_id)
+        raise
 
 
 def delete_vector_store_sources(sources: list[str], workspace_id: int = None):
@@ -160,9 +167,12 @@ def delete_all_vector_store_documents(workspace_id: int = None):
         collection_name = f"workspace_{workspace_id}" if workspace_id is not None else "global_docs"
         try:
             client.delete_collection(collection_name)
-        except Exception:
-            pass
-    except Exception as e:
-        print(f"Error clearing vector store: {e}")
+        except Exception as e:
+            if _is_missing_collection_error(e):
+                return
+            raise
+    except Exception:
+        logger.exception("Error clearing vector store for workspace %s", workspace_id)
+        raise
 
 

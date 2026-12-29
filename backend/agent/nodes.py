@@ -139,21 +139,21 @@ async def router_node(state: AgentState):
     raw_question = state["question"]
     q_lower = raw_question.lower().strip()
     
-    # 1. Zero-latency instant heuristic matching (0ms)
-    if any(w in q_lower for w in ["deep research", "deep dive", "investigate in depth", "comprehensive analysis", "multi-hop", "thorough investigation", "autonomous research"]):
-        print("Routing (instant heuristic): deep_research")
+    # 1. Zero-latency instant heuristic matching (0ms) using word boundaries
+    if re.search(r"\b(?:deep research|deep dive|investigate in depth|comprehensive analysis|multi-hop|thorough investigation|autonomous research)\b", q_lower):
+        logger.debug("Routing (instant heuristic): deep_research")
         return {"generation": "deep_research", "is_deep_research": True}
-    if any(w in q_lower for w in ["compare", "versus", " vs ", "difference between", "contrasting", "comparison"]):
-        print(f"Routing (instant heuristic): compare")
+    if re.search(r"\b(?:compare|versus|vs|difference between|contrasting|comparison)\b", q_lower):
+        logger.debug("Routing (instant heuristic): compare")
         return {"generation": "compare"}
-    if any(w in q_lower for w in ["summarize", "summary", "tl;dr", "tldr", "overview", "briefly explain", "synopsis"]):
-        print(f"Routing (instant heuristic): summarize")
+    if re.search(r"\b(?:summarize|summary|tl;dr|tldr|overview|briefly explain|synopsis)\b", q_lower):
+        logger.debug("Routing (instant heuristic): summarize")
         return {"generation": "summarize"}
-    if any(w in q_lower for w in ["extract", "pull out", "give me numbers", "exact data", "list all", "key metrics"]):
-        print(f"Routing (instant heuristic): extract")
+    if re.search(r"\b(?:extract|pull out|give me numbers|exact data|list all|key metrics)\b", q_lower):
+        logger.debug("Routing (instant heuristic): extract")
         return {"generation": "extract"}
-    if any(w in q_lower for w in ["insight", "analyze", "analysis", "recommend", "correct", "evaluate", "what does this mean", "strategy", "opinion", "is my approach"]):
-        print(f"Routing (instant heuristic): insight")
+    if re.search(r"\b(?:insight|insights|recommend|recommendations|evaluate|what does this mean|strategy|is my approach)\b", q_lower):
+        logger.debug("Routing (instant heuristic): insight")
         return {"generation": "insight"}
 
     print(f"Routing via LLM: {raw_question}")
@@ -247,7 +247,7 @@ async def retrieve_node(state: AgentState):
             t = d.metadata.get("timestamp", "00:00")
             media_url = _derive_storage_url(source_path, filename)
             frame_url = d.metadata.get("frame_url", "")
-            frame_suffix = f" with Keyframe URL: {frame_url}" if frame_url else ""
+            frame_suffix = f" with Frame Image URL: {frame_url}" if frame_url else ""
             entry = f"Source: {filename} (Video Segment at {t}, Media URL: {media_url}{frame_suffix})\nContent: {d.page_content}"
         else:
             page_num = d.metadata.get("page", "?")
@@ -269,9 +269,9 @@ async def run_tool(state: AgentState, chain, name: str):
     Returns:
         dict: The updated state dictionary containing the generated 'generation'.
     """
-    print(f"Executing Tool: {name}")
+    logger.info("Executing Tool: %s", name)
     docs = state.get("documents", [])
-    context = "\n\n".join(docs) if docs else "No relevant context found in documents."
+    context = budget_and_deduplicate_evidence(docs, max_chars=7500)
     question = state.get("question", "")
     
     # Format chat history
@@ -287,9 +287,9 @@ async def run_tool(state: AgentState, chain, name: str):
     try:
         result = await chain.ainvoke({"context": context, "question": question, "chat_history": chat_history_str})
         return {"generation": result}
-    except Exception as e:
-        print(f"Error in {name}: {e}")
-        return {"generation": f"Error generating response: {e}"}
+    except Exception:
+        logger.exception("Error in tool '%s'", name)
+        return {"generation": "Error generating response. Please try again."}
 
 async def summarize_node(state: AgentState):
     """
@@ -736,7 +736,7 @@ async def deep_synthesizer_node(state: AgentState):
                     "active"
                 )
                 compact_context = budget_and_deduplicate_evidence(docs, max_chars=4000)
-                fallback_llm = get_llm(streaming=False, max_tokens=1500, model="openai/gpt-oss-20b")
+                fallback_llm = get_llm(streaming=False, max_tokens=1500, model=settings.FALLBACK_LLM_MODEL)
                 from langchain_core.output_parsers import StrOutputParser
                 from backend.agent.tools import deep_research_prompt
                 fallback_chain = deep_research_prompt | fallback_llm | StrOutputParser()

@@ -54,9 +54,12 @@ def _parse_and_validate_url_target(url: str) -> tuple[str, str, int]:
         raise HTTPException(status_code=400, detail="URL must contain a valid domain name or host.")
 
     try:
-        port = parsed.port or (443 if scheme == "https" else 80)
+        parsed_port = parsed.port
     except ValueError:
         raise HTTPException(status_code=400, detail="Malformed URL port.")
+    if parsed_port == 0:
+        raise HTTPException(status_code=400, detail="Invalid URL port.")
+    port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
 
     hostname_lower = hostname.lower()
     normalized_host = hostname_lower.rstrip(".")

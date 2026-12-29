@@ -225,10 +225,6 @@ function connectWebSocket() {
 window.addEventListener('DOMContentLoaded', async () => {
     console.log("Page loaded, fetching session data...");
 
-    if (window.Notification && Notification.permission === "default") {
-        Notification.requestPermission();
-    }
-
     try {
         // Check authentication status first
         const authResponse = await fetch(`${API_URL}/auth/me`);
@@ -822,59 +818,63 @@ async function handleFileUpload(files) {
     if (isUploadingFile) return;
     isUploadingFile = true;
 
-    const file = files[0];
-
-    // If no conversation is selected, auto-create one first
-    if (!currentConversationId) {
-        try {
-            const resp = await fetch(`${API_URL}/tools/conversations`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ title: file.name.replace(/\.[^/.]+$/, "") || "New Chat" })
-            });
-            const convData = await resp.json();
-            if (convData.status === 200 && convData.data) {
-                currentConversationId = convData.data.id;
-                await loadConversationsWithoutSwitching();
-                switchConversation(currentConversationId);
-            }
-        } catch (err) {
-            console.error("Failed to auto-create conversation for upload:", err);
-        }
-    }
-
-    const formData = new FormData();
-    formData.append("file", file);
-    if (currentConversationId) {
-        formData.append("conversation_id", currentConversationId);
-    }
-
-    showToast(`Uploading ${file.name}...`, "info");
+    const fileList = Array.from(files);
 
     try {
-        const response = await fetch(`${API_URL}/ingestion/upload`, { method: "POST", body: formData });
-        const data = await response.json();
-
-        if (response.ok && data.status === 200) {
-            if (data.data && data.data.already_indexed) {
-                showToast(`✨ ${data.data.filename || file.name} already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
-                addFileCard(data.data.filename);
-                if (typeof updateKnowledgeGraphBadge === 'function') {
-                    updateKnowledgeGraphBadge(currentConversationId);
+        for (const file of fileList) {
+            // If no conversation is selected, auto-create one first
+            if (!currentConversationId) {
+                try {
+                    const resp = await fetch(`${API_URL}/tools/conversations`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ title: file.name.replace(/\.[^/.]+$/, "") || "New Chat" })
+                    });
+                    const convData = await resp.json();
+                    if (convData.status === 200 && convData.data) {
+                        currentConversationId = convData.data.id;
+                        await loadConversationsWithoutSwitching();
+                        switchConversation(currentConversationId);
+                    }
+                } catch (err) {
+                    console.error("Failed to auto-create conversation for upload:", err);
                 }
-                return;
             }
-            showToast("Upload accepted! Processing in background...", "info");
-            if (data.data && data.data.task_id) {
-                trackIngestionProgress(data.data.task_id, data.data.filename);
-            } else {
-                addFileCard(data.data.filename);
+
+            const formData = new FormData();
+            formData.append("file", file);
+            if (currentConversationId) {
+                formData.append("conversation_id", currentConversationId);
             }
-        } else {
-            throw new Error(data.message || "Failed to upload file");
+
+            showToast(`Uploading ${file.name}...`, "info");
+
+            try {
+                const response = await fetch(`${API_URL}/ingestion/upload`, { method: "POST", body: formData });
+                const data = await response.json();
+
+                if (response.ok && data.status === 200) {
+                    if (data.data && data.data.already_indexed) {
+                        showToast(`✨ ${data.data.filename || file.name} already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                        addFileCard(data.data.filename);
+                        if (typeof updateKnowledgeGraphBadge === 'function') {
+                            updateKnowledgeGraphBadge(currentConversationId);
+                        }
+                        continue;
+                    }
+                    showToast("Upload accepted! Processing in background...", "info");
+                    if (data.data && data.data.task_id) {
+                        trackIngestionProgress(data.data.task_id, data.data.filename);
+                    } else {
+                        addFileCard(data.data.filename);
+                    }
+                } else {
+                    throw new Error(data.message || "Failed to upload file");
+                }
+            } catch (error) {
+                showToast(error.message, "error");
+            }
         }
-    } catch (error) {
-        showToast(error.message, "error");
     } finally {
         isUploadingFile = false;
         const fileInput = document.getElementById("file-upload");
@@ -1704,15 +1704,15 @@ async function resetSession() {
             document.getElementById("file-list").innerHTML = "";
             document.getElementById("file-list-title").classList.add("hidden");
 
-            // Re-add welcome screen
+            // Re-add welcome screen (dark/light aware)
             const history = document.getElementById("chat-history");
             history.innerHTML = `
-                <div class="flex flex-col items-center justify-center h-full text-center space-y-4 opacity-60 animate-pulse" id="welcome-screen">
-                    <div class="w-16 h-16 bg-gray-100 rounded-2xl flex items-center justify-center mb-2">
-                        <span class="material-symbols-rounded text-gray-400 text-4xl">smart_toy</span>
+                <div class="flex flex-col items-center justify-center h-full text-center space-y-4 opacity-80" id="welcome-screen">
+                    <div class="w-16 h-16 bg-brand-500/10 border border-brand-500/20 rounded-2xl flex items-center justify-center mb-2">
+                        <span class="material-symbols-rounded text-brand-600 dark:text-brand-400 text-4xl">smart_toy</span>
                     </div>
-                    <h2 class="text-xl font-semibold text-gray-700">What shall we analyze today?</h2>
-                    <p class="text-sm text-gray-500 max-w-md">Upload a document to unlock specialized tools like Summarization, Comparison, and Data Extraction.</p>
+                    <h2 class="text-xl font-semibold text-slate-800 dark:text-white">What shall we analyze today?</h2>
+                    <p class="text-sm text-slate-500 dark:text-slate-400 max-w-md">Upload a document to unlock specialized tools like Summarization, Comparison, and Data Extraction.</p>
                 </div>
             `;
 
@@ -1827,7 +1827,12 @@ function appendBotStreamMessage(id) {
             <div class="message-content glass-card border border-slate-200/80 dark:border-white/5 text-slate-800 dark:text-slate-200 w-full overflow-hidden px-6 py-5 rounded-2xl rounded-tl-none text-[13.5px] leading-relaxed prose prose-p:my-1.5 prose-ul:my-1 break-words">
                 <p></p>
             </div>
-            <div class="action-panel flex justify-end mt-2 hidden">
+            <div class="action-panel flex justify-end gap-2 mt-2 hidden">
+                <button class="copy-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
+                        title="Copy Markdown">
+                    <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">content_copy</span>
+                    Copy
+                </button>
                 <button class="download-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
                         title="Download as Markdown">
                     <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">download</span>
@@ -2131,6 +2136,10 @@ function renderStreamContent(div, text, isDone) {
             if (window.Motion && typeof window.Motion.animate === "function") {
                 window.Motion.animate(actionPanel, { opacity: [0, 1], y: [4, 0] }, { duration: 0.25, easing: "ease-out" });
             }
+            const copyBtnEl = actionPanel.querySelector('.copy-report-btn');
+            if (copyBtnEl) {
+                copyBtnEl.onclick = () => copyMessageText(text);
+            }
             const downloadBtnEl = actionPanel.querySelector('.download-report-btn');
             if (downloadBtnEl) {
                 downloadBtnEl.onclick = () => downloadReportDirect(text);
@@ -2321,7 +2330,7 @@ function parseMediaHref(mediaHref) {
 
     const rawSegments = rawPath.split("/");
     const decodedSegments = decodedPath.split("/");
-    if (rawSegments.includes("..") || decodedSegments.includes("..")) {
+    if (rawSegments.includes("..") || decodedSegments.includes("..") || rawSegments.includes(".") || decodedSegments.includes(".")) {
         return null;
     }
 
@@ -2353,9 +2362,20 @@ function parseMediaHref(mediaHref) {
     if (fragment) {
         const tMatch = fragment.match(/(?:^|[&,])t=([^&,]+)/i);
         if (tMatch) {
-            const parsedTime = Number(tMatch[1].trim());
-            if (Number.isFinite(parsedTime) && parsedTime >= 0) {
-                startSeconds = parsedTime;
+            const rawTime = tMatch[1].trim();
+            if (/^\d+:\d{1,2}(?::\d{1,2})?$/.test(rawTime)) {
+                const parts = rawTime.split(":").map(Number);
+                if (parts.length === 2) {
+                    startSeconds = parts[0] * 60 + parts[1];
+                } else if (parts.length === 3) {
+                    startSeconds = parts[0] * 3600 + parts[1] * 60 + parts[2];
+                }
+            } else {
+                const cleanedTime = rawTime.replace(/s$/i, "");
+                const parsedTime = Number(cleanedTime);
+                if (Number.isFinite(parsedTime) && parsedTime >= 0) {
+                    startSeconds = parsedTime;
+                }
             }
         }
     }
@@ -2471,7 +2491,12 @@ function appendMessage(role, text) {
                 ${contentHtml}
             </div>
             ${isBot ? `
-                <div class="flex justify-end mt-2">
+                <div class="flex justify-end gap-2 mt-2">
+                    <button class="copy-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
+                            title="Copy Markdown">
+                        <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">content_copy</span>
+                        Copy
+                    </button>
                     <button class="download-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
                             title="Download as Markdown">
                         <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">download</span>
@@ -2484,6 +2509,10 @@ function appendMessage(role, text) {
     
     // Bind click event directly to prevent inline onclick string escaping syntax errors
     if (isBot) {
+        const copyBtnEl = div.querySelector('.copy-report-btn');
+        if (copyBtnEl) {
+            copyBtnEl.onclick = () => copyMessageText(text);
+        }
         const downloadBtnEl = div.querySelector('.download-report-btn');
         if (downloadBtnEl) {
             downloadBtnEl.onclick = () => downloadReportDirect(text);
@@ -2531,6 +2560,19 @@ function removeLoading(id) { const el = document.getElementById(id); if (el) el.
 // ==========================================
 // 9. DOWNLOAD HELPER
 // ==========================================
+async function copyMessageText(text) {
+    if (!text) {
+        showToast("No content to copy", "error");
+        return;
+    }
+    try {
+        await navigator.clipboard.writeText(text);
+        showToast("Copied response to clipboard", "success");
+    } catch (e) {
+        showToast("Failed to copy to clipboard", "error");
+    }
+}
+
 function downloadReportDirect(text) {
     try {
         if (!text) {
@@ -3120,23 +3162,69 @@ function closeKgInspector() {
     kgSelectedNode = null;
 }
 
+function applyKnowledgeGraphTheme() {
+    if (!kgNetwork || !kgVisNodes || !kgVisEdges) return;
+    const isDarkMode = document.documentElement.classList.contains('dark');
+    const labelColor = isDarkMode ? '#e2e8f0' : '#1e293b';
+    const strokeColor = isDarkMode ? '#0f172a' : '#ffffff';
+    const edgeColor = isDarkMode ? '#64748b' : '#94a3b8';
+    const edgeFontColor = isDarkMode ? '#94a3b8' : '#64748b';
+    const edgeLabelBg = isDarkMode ? '#0f172a' : '#ffffff';
+
+    kgVisNodes.forEach(node => {
+        kgVisNodes.update({
+            id: node.id,
+            font: {
+                ...(node.font || {}),
+                color: labelColor,
+                strokeColor: strokeColor
+            }
+        });
+    });
+
+    kgVisEdges.forEach(edge => {
+        kgVisEdges.update({
+            id: edge.id,
+            color: {
+                ...(edge.color || {}),
+                color: edgeColor
+            },
+            font: {
+                ...(edge.font || {}),
+                color: edgeFontColor,
+                background: edgeLabelBg
+            }
+        });
+    });
+}
+
 function filterGraphBySearch(query) {
     if (!kgNetwork || !kgVisNodes) return;
     const q = (query || "").trim().toLowerCase();
     if (!q) {
+        kgNetwork.unselectAll();
         resetGraphCamera();
         return;
     }
 
     const allNodes = kgVisNodes.get();
-    const match = allNodes.find(n => n.label.toLowerCase().includes(q));
-    if (match) {
-        kgNetwork.focus(match.id, {
-            scale: 1.3,
-            animation: { duration: 400, easingFunction: 'easeInOutQuad' }
-        });
-        kgNetwork.selectNodes([match.id]);
-        openKgNodeInspector(match.raw);
+    const matches = allNodes.filter(n => n.label.toLowerCase().includes(q));
+    if (matches.length > 0) {
+        const matchIds = matches.map(m => m.id);
+        kgNetwork.selectNodes(matchIds);
+        if (matches.length === 1) {
+            kgNetwork.focus(matches[0].id, {
+                scale: 1.3,
+                animation: { duration: 400, easingFunction: 'easeInOutQuad' }
+            });
+            openKgNodeInspector(matches[0].raw);
+        } else {
+            kgNetwork.fit({
+                nodes: matchIds,
+                animation: { duration: 400, easingFunction: 'easeInOutQuad' }
+            });
+            openKgNodeInspector(matches[0].raw);
+        }
     }
 }
 

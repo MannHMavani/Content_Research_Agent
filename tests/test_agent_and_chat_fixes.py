@@ -123,7 +123,7 @@ async def test_retrieve_and_parallel_investigator_include_media_url_for_audio_an
     )
     assert "Media URL: /storage/uploads/ws_1/slot/podcast.mp3" in ret_res["documents"][0]
     assert "Media URL: /storage/uploads/ws_1/slot/clip.mp4" in ret_res["documents"][1]
-    assert "Keyframe URL: /storage/extracted_frames/ws_1/clip_frame_001.jpg" in ret_res["documents"][1]
+    assert "Frame Image URL: /storage/extracted_frames/ws_1/clip_frame_001.jpg" in ret_res["documents"][1]
 
     deep_res = await nodes.parallel_investigator_node(
         {

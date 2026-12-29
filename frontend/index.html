@@ -663,16 +663,16 @@
                 </div>
             </div>
 
-            <!-- Bottom Compliance Footer -->
+            <!-- Bottom Security Footer -->
             <div class="relative z-10 p-10 pt-4 flex items-center justify-between border-t border-white/5">
                 <div class="flex items-center gap-2 text-xs text-slate-400">
                     <span class="material-symbols-rounded text-sm text-emerald-400">verified</span>
-                    <span>Enterprise Security Certified</span>
+                    <span>WorkOS SSO Authentication</span>
                 </div>
                 <div class="flex items-center gap-4 text-[11px] text-slate-500">
-                    <span>256-Bit Encryption</span>
+                    <span>Workspace-Isolated Storage</span>
                     <span>•</span>
-                    <span>SOC 2 Compliant</span>
+                    <span>HttpOnly JWT Sessions</span>
                 </div>
             </div>
         </div>
@@ -733,7 +733,7 @@
                             <div class="w-7 h-7 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-100 dark:border-indigo-800/40 flex items-center justify-center flex-shrink-0 text-indigo-600 dark:text-indigo-400">
                                 <span class="material-symbols-rounded text-sm">shield</span>
                             </div>
-                            <span>Protected by Enterprise Security Standards</span>
+                            <span>Workspace-Isolated Storage &amp; Session Auth</span>
                         </div>
                         <div class="flex items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
                             <div class="w-7 h-7 rounded-lg bg-purple-50 dark:bg-purple-950/50 border border-purple-100 dark:border-purple-800/40 flex items-center justify-center flex-shrink-0 text-purple-600 dark:text-purple-400">
@@ -840,7 +840,7 @@
                 </div>
             </div>
             <!-- Mobile Close Button -->
-            <button onclick="toggleSidebar(false)" class="lg:hidden p-2 rounded-lg hover:bg-slate-200/50 dark:hover:bg-white/5 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white transition-all flex items-center justify-center" title="Close Menu">
+            <button onclick="toggleSidebar(false)" aria-label="Close sidebar menu" class="lg:hidden p-2 rounded-lg hover:bg-slate-200/50 dark:hover:bg-white/5 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white transition-all flex items-center justify-center" title="Close Menu">
                 <span class="material-symbols-rounded text-lg">close</span>
             </button>
         </div>
@@ -891,7 +891,7 @@
                 <div id="ingest-panel-file" class="block">
                     <label id="drop-zone" for="file-upload" 
                          class="group block border border-dashed border-slate-300/80 dark:border-white/10 hover:border-indigo-400/60 dark:hover:border-indigo-400/40 rounded-2xl p-4 text-center transition-all duration-300 cursor-pointer bg-white/60 dark:bg-white/[0.02] hover:bg-indigo-50/30 dark:hover:bg-indigo-500/[0.03] shadow-xs">
-                        <input type="file" id="file-upload" class="sr-only">
+                        <input type="file" id="file-upload" multiple class="sr-only">
                         <div class="w-10 h-10 rounded-2xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/80 dark:border-indigo-500/20 group-hover:scale-105 group-hover:bg-indigo-100/80 dark:group-hover:bg-indigo-500/20 flex items-center justify-center mx-auto mb-2 transition-all">
                             <span class="material-symbols-rounded text-xl text-indigo-600 dark:text-indigo-400">cloud_upload</span>
                         </div>
@@ -1090,7 +1090,7 @@
         <header class="h-16 border-b border-slate-200/60 dark:border-white/5 flex items-center justify-between px-6 lg:px-8 z-10 bg-white/20 dark:bg-slateDark-950/20 backdrop-blur-md transition-colors duration-300">
             <div class="flex items-center gap-3">
                 <!-- Mobile Sidebar Trigger -->
-                <button onclick="toggleSidebar(true)" class="lg:hidden p-2 rounded-xl bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/5 text-slate-600 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm" title="Open Menu">
+                <button onclick="toggleSidebar(true)" aria-label="Open sidebar menu" class="lg:hidden p-2 rounded-xl bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/5 text-slate-600 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm" title="Open Menu">
                     <span class="material-symbols-rounded text-lg">menu</span>
                 </button>
                 <span class="text-xs bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 px-2.5 py-1 rounded-full border border-slate-300/30 dark:border-white/5 font-semibold font-display">Workspace</span>
@@ -1107,13 +1107,13 @@
                 <!-- User Profile & Logout -->
                 <div id="user-profile" class="hidden flex items-center gap-2">
                     <span id="user-name" class="text-xs font-semibold text-slate-700 dark:text-slate-300"></span>
-                    <button onclick="logout()" class="w-8 h-8 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 transition-all flex items-center justify-center" title="Logout">
+                    <button onclick="logout()" aria-label="Log out" class="w-8 h-8 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 transition-all flex items-center justify-center" title="Logout">
                         <span class="material-symbols-rounded text-lg">logout</span>
                     </button>
                 </div>
 
                 <!-- Theme Toggle Button -->
-                <button id="theme-toggle" class="w-8 h-8 rounded-lg bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/5 text-slate-500 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm">
+                <button id="theme-toggle" aria-label="Toggle dark or light theme" class="w-8 h-8 rounded-lg bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/5 text-slate-500 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm">
                     <span id="theme-toggle-dark-icon" class="material-symbols-rounded text-lg hidden">dark_mode</span>
                     <span id="theme-toggle-light-icon" class="material-symbols-rounded text-lg hidden">light_mode</span>
                 </button>
@@ -1253,6 +1253,9 @@
                 document.documentElement.classList.add('dark');
                 localStorage.setItem('color-theme', 'dark');
             }
+            if (typeof applyKnowledgeGraphTheme === 'function') {
+                applyKnowledgeGraphTheme();
+            }
         });
 
         // Sidebar Drawer toggle utility
@@ -1274,7 +1277,7 @@
     <!-- Image Lightbox Modal -->
     <div id="image-modal" onclick="closeImageModal()" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex flex-col items-center justify-center p-4 transition-all duration-300 opacity-0 cursor-pointer">
         <div onclick="event.stopPropagation()" class="relative max-w-5xl w-full flex flex-col items-center cursor-default">
-            <button onclick="closeImageModal()" class="absolute -top-12 right-0 text-white/70 hover:text-white p-2 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md transition-all shadow-md">
+            <button onclick="closeImageModal()" aria-label="Close image preview" class="absolute -top-12 right-0 text-white/70 hover:text-white p-2 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md transition-all shadow-md">
                 <span class="material-symbols-rounded block text-xl">close</span>
             </button>
             <img id="image-modal-img" src="" alt="Keyframe image" class="max-h-[82vh] max-w-full rounded-2xl shadow-2xl border border-white/10 object-contain bg-slate-900">

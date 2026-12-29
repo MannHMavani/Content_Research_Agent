@@ -165,7 +165,7 @@ async def upload_file(
     candidate_name = sanitize_filename(raw_name, fallback="upload")
     _validate_upload(file, safe_filename=candidate_name)
 
-    safe_filename, file_path = allocate_workspace_upload_path(workspace_id, raw_name)
+    safe_filename, file_path = allocate_workspace_upload_path(workspace_id, candidate_name)
 
     # Stream in 1 MB chunks and abort immediately if size exceeds limit.
     total_bytes = 0
@@ -636,6 +636,8 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
 
     orphaned_sources: list[str] = []
     for raw_path in owned_paths:
+        if "extracted_frames" in raw_path.replace("\\", "/").split("/"):
+            continue
         if raw_path in remaining_ws_paths:
             continue
         resolved_info = _resolve_workspace_deletable_path(raw_path, workspace_id)
@@ -652,7 +654,6 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
             raise HTTPException(status_code=500, detail="Failed to remove document records.")
 
     # 4. Physically delete only resolved paths owned by this workspace (or unshared legacy flat files)
-
     physical_deleted = False
     for raw_path in owned_paths:
         if raw_path in remaining_ws_paths:

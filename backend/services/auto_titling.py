@@ -3,6 +3,7 @@ import asyncio
 import logging
 from typing import Optional
 from langchain_core.messages import SystemMessage, HumanMessage
+from backend.config.settings import settings
 from backend.services.llm import get_llm
 from backend.database.database import get_conversation, rename_conversation
 
@@ -40,7 +41,7 @@ async def generate_conversation_title(user_message: str) -> str:
 
     try:
         # Use fast, lightweight model with sufficient tokens for reasoning + output
-        llm = get_llm(streaming=False, max_tokens=250, model="openai/gpt-oss-20b")
+        llm = get_llm(streaming=False, max_tokens=250, model=settings.TITLE_LLM_MODEL)
         messages = [
             SystemMessage(content=TITLING_PROMPT),
             HumanMessage(content=trimmed_msg)

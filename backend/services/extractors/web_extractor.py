@@ -82,7 +82,10 @@ async def fetch_html_safely(
                         chunks.extend(chunk)
 
                     encoding = resp.encoding or "utf-8"
-                    return current_url, chunks.decode(encoding, errors="replace")
+                    try:
+                        return current_url, chunks.decode(encoding, errors="replace")
+                    except LookupError:
+                        return current_url, chunks.decode("utf-8", errors="replace")
 
         raise HTTPException(status_code=400, detail="Too many redirects.")
     except HTTPException:
