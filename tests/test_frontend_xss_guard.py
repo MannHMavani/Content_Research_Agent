@@ -230,8 +230,11 @@ def test_escape_html_and_sanitize_url_and_sanitize_html_runtime():
     snippet = "\n".join(
         [
             _extract_const(js, "ALLOWED_SANITIZE_URI_REGEXP"),
+            _extract_const(js, "BLOCKED_DATA_URI_ATTRS"),
+            _extract_const(js, "_domPurifyHookedInstances"),
             _extract_js_function(js, "escapeHtml"),
             _extract_js_function(js, "sanitizeUrl"),
+            _extract_js_function(js, "ensureDomPurifyHooks"),
             _extract_js_function(js, "sanitizeHtml"),
             _extract_js_function(js, "prepareMarkdownText"),
         ]
@@ -255,6 +258,8 @@ assert.equal(sanitizeUrl("  JaVa\\tScRiPt:alert(1)"), "");
 assert.equal(sanitizeUrl("vbscript:msgbox(1)"), "");
 assert.equal(sanitizeUrl("data:text/html,<script>alert(1)</script>"), "");
 assert.equal(sanitizeUrl("//evil.com/x.png"), "");
+assert.equal(sanitizeUrl("/\\\\evil.com/x.png"), "");
+assert.equal(sanitizeUrl("  /\\\\evil.com/x.png"), "");
 assert.equal(sanitizeUrl("/storage/uploads/ws_1/a/img.png"), "/storage/uploads/ws_1/a/img.png");
 assert.equal(sanitizeUrl("https://example.com"), "https://example.com");
 assert.equal(sanitizeUrl("http://example.com/a.png"), "http://example.com/a.png");
@@ -265,6 +270,7 @@ assert.equal(prepareMarkdownText("![x](javascript:alert(1))"), "");
 assert.equal(prepareMarkdownText("![x](data:text/html,<script>alert(1)</script>)"), "");
 assert.equal(prepareMarkdownText("![x](vbscript:msgbox(1))"), "");
 assert.equal(prepareMarkdownText("![x](//evil.com/a.png)"), "");
+assert.equal(prepareMarkdownText("![x](/\\\\evil.com/a.png)"), "");
 assert.equal(
     prepareMarkdownText("![ok](/storage/uploads/ws_1/a/img.png)"),
     "![ok](/storage/uploads/ws_1/a/img.png)"
@@ -278,22 +284,52 @@ assert.equal(
     "![rel](/storage/uploads/ws_1/a/img.png)"
 );
 
-// sanitizeHtml passes strict config to DOMPurify
+// sanitizeHtml registers one-time uponSanitizeAttribute hook and passes strict config
 let captured = null;
+const registeredHooks = [];
 global.DOMPurify = {{
+    addHook(name, fn) {{
+        registeredHooks.push({{ name, fn }});
+    }},
     sanitize(html, cfg) {{
         captured = {{ html, cfg }};
         return "CLEANED";
     }}
 }};
 assert.equal(sanitizeHtml("<script>alert(1)</script><p>ok</p>"), "CLEANED");
-assert.equal(captured.html, "<script>alert(1)</script><p>ok</p>");
+assert.equal(sanitizeHtml("<p>second call</p>"), "CLEANED");
+assert.equal(registeredHooks.length, 1);
+assert.equal(registeredHooks[0].name, "uponSanitizeAttribute");
+const hook = registeredHooks[0].fn;
+for (const attrName of ['src', 'href', 'xlink:href', 'action', 'formaction', 'poster']) {{
+    for (const badVal of [
+        'data:image/svg+xml,<svg onload=alert(1)>',
+        '  DaTa\\t:text/html,hi',
+        '\\x00data:image/png;base64,AAAA',
+    ]) {{
+        const data = {{ attrName, attrValue: badVal, keepAttr: true }};
+        hook(null, data);
+        assert.equal(data.keepAttr, false, `Expected ${{attrName}}=${{badVal}} to be stripped`);
+    }}
+    const safeData = {{ attrName, attrValue: 'https://example.com/ok.png', keepAttr: true }};
+    hook(null, safeData);
+    assert.equal(safeData.keepAttr, true);
+}}
+const relData = {{ attrName: 'src', attrValue: '/storage/uploads/ws_1/a.png', keepAttr: true }};
+hook(null, relData);
+assert.equal(relData.keepAttr, true);
+const nonUriData = {{ attrName: 'alt', attrValue: 'data: caption text', keepAttr: true }};
+hook(null, nonUriData);
+assert.equal(nonUriData.keepAttr, true);
+
+assert.equal(captured.html, "<p>second call</p>");
 assert.ok(captured.cfg.ALLOWED_URI_REGEXP instanceof RegExp);
 assert.ok(captured.cfg.ALLOWED_URI_REGEXP.test("https://example.com"));
 assert.ok(captured.cfg.ALLOWED_URI_REGEXP.test("http://example.com"));
 assert.ok(captured.cfg.ALLOWED_URI_REGEXP.test("media://item/1"));
 assert.ok(captured.cfg.ALLOWED_URI_REGEXP.test("/storage/a.png"));
 assert.ok(!captured.cfg.ALLOWED_URI_REGEXP.test("//evil.com/a.png"));
+assert.ok(!captured.cfg.ALLOWED_URI_REGEXP.test("/\\\\evil.com/a.png"));
 assert.ok(!captured.cfg.ALLOWED_URI_REGEXP.test("javascript:alert(1)"));
 assert.ok(!captured.cfg.ALLOWED_URI_REGEXP.test("data:text/html,hi"));
 assert.deepEqual(captured.cfg.FORBID_TAGS, ['script', 'style', 'iframe', 'object', 'embed', 'form']);

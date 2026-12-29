@@ -147,7 +147,21 @@ async def callback(request: Request, code: str, state: str | None = None):
         raise
     except Exception:
         logger.exception("Authentication callback failed")
-        raise HTTPException(status_code=400, detail="Authentication failed.")
+        error_response = JSONResponse(
+            status_code=400,
+            content={
+                "status": 400,
+                "message": "Authentication failed.",
+                "error": {},
+            },
+        )
+        error_response.delete_cookie(
+            "oauth_state",
+            httponly=True,
+            samesite="lax",
+            secure=settings.COOKIE_SECURE,
+        )
+        return error_response
 
 @router.get("/me")
 async def get_me(request: Request):

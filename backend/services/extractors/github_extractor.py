@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import time
@@ -8,6 +9,7 @@ from backend.config.settings import settings
 from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_filename
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+logger = logging.getLogger(__name__)
 
 def parse_github_repo(url: str) -> tuple[str, str]:
     """Parses owner and repo name from GitHub URL."""
@@ -46,7 +48,8 @@ async def extract_github_repo_docs(url: str, workspace_id: int | None = None) ->
         except HTTPException:
             raise
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Failed to connect to GitHub: {str(e)}")
+            logger.warning("Failed to connect to GitHub for %s/%s: %s", owner, repo, e)
+            raise HTTPException(status_code=400, detail="Failed to connect to GitHub.")
 
         description = repo_info.get("description") or "No description provided."
         stars = repo_info.get("stargazers_count", 0)

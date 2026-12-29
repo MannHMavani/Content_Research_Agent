@@ -150,7 +150,9 @@ def test_auth_callback_sets_secure_flag_when_configured(monkeypatch):
     monkeypatch.setattr(settings, "COOKIE_SECURE", True)
 
     fake_access_token = jwt.encode(
-        {"sid": "workos_sess_123"}, "unused", algorithm="HS256"
+        {"sid": "workos_sess_123"},
+        "test-workos-access-token-signing-secret-32b",
+        algorithm="HS256",
     )
     fake_auth_response = SimpleNamespace(
         user=SimpleNamespace(
@@ -296,3 +298,18 @@ def test_settings_defaults_and_cookie_secure_derivation(monkeypatch):
     monkeypatch.setenv("COOKIE_SECURE", "true")
     override_true = Settings()
     assert override_true.COOKIE_SECURE is True
+
+
+def test_settings_parse_bool_fails_closed(monkeypatch):
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        monkeypatch.setenv("COOKIE_SECURE", truthy)
+        assert Settings().COOKIE_SECURE is True
+
+    for falsy in ("0", "false", "FALSE", "no", "off"):
+        monkeypatch.setenv("COOKIE_SECURE", falsy)
+        assert Settings().COOKIE_SECURE is False
+
+    for invalid in ("treu", "maybe", "2"):
+        monkeypatch.setenv("COOKIE_SECURE", invalid)
+        with pytest.raises(ValueError):
+            Settings()

@@ -11,7 +11,9 @@ let activeLoadingId = null;
 // ==========================================
 // 0. XSS SANITIZATION HELPERS
 // ==========================================
-const ALLOWED_SANITIZE_URI_REGEXP = /^(?:(?:https?|media):|\/(?!\/)|#)/i;
+const ALLOWED_SANITIZE_URI_REGEXP = /^(?:(?:https?|media):|\/(?![/\\])|#)/i;
+const BLOCKED_DATA_URI_ATTRS = new Set(['src', 'href', 'xlink:href', 'action', 'formaction', 'poster']);
+const _domPurifyHookedInstances = new WeakSet();
 
 function escapeHtml(value) {
     if (value === null || value === undefined) return "";
@@ -30,7 +32,7 @@ function sanitizeUrl(rawUrl) {
     // Strip control characters and ASCII whitespace before scheme checks (blocks java\tscript:)
     const stripped = trimmed.replace(/[\u0000-\u0020\u007f]+/g, "");
     if (!stripped) return "";
-    if (stripped.startsWith("/") && !stripped.startsWith("//")) {
+    if (stripped.startsWith("/") && !stripped.startsWith("//") && !stripped.startsWith("/\\")) {
         return trimmed;
     }
     const schemeMatch = stripped.match(/^([a-z][a-z0-9+.-]*):/i);
@@ -44,10 +46,27 @@ function sanitizeUrl(rawUrl) {
     return "";
 }
 
+function ensureDomPurifyHooks(purify) {
+    if (!purify || typeof purify.addHook !== "function" || _domPurifyHookedInstances.has(purify)) {
+        return;
+    }
+    purify.addHook('uponSanitizeAttribute', (node, data) => {
+        const attrName = (data && typeof data.attrName === "string") ? data.attrName.toLowerCase() : "";
+        if (!BLOCKED_DATA_URI_ATTRS.has(attrName)) return;
+        const rawValue = (data && typeof data.attrValue === "string") ? data.attrValue : "";
+        const normalized = rawValue.replace(/[\u0000-\u0020\u007f]+/g, "");
+        if (/^data:/i.test(normalized)) {
+            data.keepAttr = false;
+        }
+    });
+    _domPurifyHookedInstances.add(purify);
+}
+
 function sanitizeHtml(html) {
     if (html === null || html === undefined) return "";
     const raw = String(html);
     if (typeof DOMPurify !== "undefined" && typeof DOMPurify.sanitize === "function") {
+        ensureDomPurifyHooks(DOMPurify);
         return DOMPurify.sanitize(raw, {
             ALLOWED_URI_REGEXP: ALLOWED_SANITIZE_URI_REGEXP,
             FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form'],
@@ -2207,7 +2226,7 @@ function prepareMarkdownText(text) {
         const schemeMatch = cleanUrl.replace(/[\u0000-\u0020\u007f]+/g, '').match(/^([a-z][a-z0-9+.-]*):/i);
         if (schemeMatch) {
             cleanUrl = sanitizeUrl(cleanUrl);
-        } else if (cleanUrl.startsWith('//')) {
+        } else if (cleanUrl.startsWith('//') || cleanUrl.startsWith('/\\')) {
             cleanUrl = '';
         } else if (!cleanUrl.startsWith('/storage/') && !cleanUrl.startsWith('/static/')) {
             if (cleanUrl.startsWith('/')) {

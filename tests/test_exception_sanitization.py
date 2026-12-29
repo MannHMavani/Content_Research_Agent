@@ -138,6 +138,7 @@ def test_ingestion_endpoints_hide_internal_exceptions(tmp_path, monkeypatch):
 
 
 def test_auth_callback_hides_internal_exception(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "COOKIE_SECURE", True)
     monkeypatch.setattr(
         auth_router.workos_client.user_management,
         "authenticate_with_code",
@@ -158,6 +159,17 @@ def test_auth_callback_hides_internal_exception(monkeypatch, caplog):
     assert "SECRET_DB_PASSWORD" not in resp.text
     assert "/etc/secrets" not in resp.text
     assert any(SECRET_ERR in rec.getMessage() or (rec.exc_text and SECRET_ERR in rec.exc_text) for rec in caplog.records)
+
+    cleared_cookie = next(
+        (h for h in resp.headers.get_list("set-cookie") if h.startswith("oauth_state=")),
+        None,
+    )
+    assert cleared_cookie is not None
+    cleared_lower = cleared_cookie.lower()
+    assert "max-age=0" in cleared_lower
+    assert "httponly" in cleared_lower
+    assert "samesite=lax" in cleared_lower
+    assert "secure" in cleared_lower
 
 
 def test_auth_callback_reraises_http_exception(monkeypatch):
@@ -221,3 +233,30 @@ async def test_background_ingestion_failure_hides_internal_exception(monkeypatch
     assert "/etc/secrets" not in repr(publish_mock.await_args_list)
 
     assert any(SECRET_ERR in rec.getMessage() or (rec.exc_text and SECRET_ERR in rec.exc_text) for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_github_extractor_hides_internal_exception(monkeypatch, caplog):
+    from backend.services.extractors import github_extractor
+
+    fake_client = AsyncMock()
+    fake_client.get.side_effect = RuntimeError(SECRET_ERR)
+    fake_cm = AsyncMock()
+    fake_cm.__aenter__.return_value = fake_client
+    fake_cm.__aexit__.return_value = False
+    monkeypatch.setattr(github_extractor.httpx, "AsyncClient", lambda **kwargs: fake_cm)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(HTTPException) as exc_info:
+            await github_extractor.extract_github_repo_docs("https://github.com/octocat/hello-world")
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Failed to connect to GitHub."
+    assert "SECRET_DB_PASSWORD" not in exc_info.value.detail
+    assert "/etc/secrets" not in exc_info.value.detail
+    assert any(
+        rec.levelno == logging.WARNING
+        and "octocat/hello-world" in rec.getMessage()
+        and SECRET_ERR in rec.getMessage()
+        for rec in caplog.records
+    )

@@ -22,7 +22,14 @@ def _parse_allowed_origins(raw: str | None) -> list[str]:
 def _parse_bool(raw: str | None, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid boolean value {raw!r}; expected one of: 1, true, yes, on, 0, false, no, off."
+    )
 
 
 class Settings:
@@ -64,7 +71,7 @@ class Settings:
 
     WORKOS_CLIENT_ID: str = os.getenv("WORKOS_CLIENT_ID", "")
     WORKOS_API_KEY: str = os.getenv("WORKOS_API_KEY", "")
-    WORKOS_REDIRECT_URI: str = os.getenv("WORKOS_REDIRECT_URI", "http://localhost:8000/auth/callback")
+    WORKOS_REDIRECT_URI: str
     ENV: str
     ALLOWED_ORIGINS: list[str]
     COOKIE_SECURE: bool

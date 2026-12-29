@@ -107,6 +107,10 @@ async def serve_storage_file(path: str, current_user: dict = Depends(get_current
             base_dir = settings.UPLOAD_DIR
             category = "uploads"
 
+        raw_legacy_path = os.path.join(base_dir, subpath)
+        if os.path.islink(raw_legacy_path):
+            raise HTTPException(status_code=403, detail="Access denied")
+
         resolved = resolve_within_directory(base_dir, subpath)
         if os.path.dirname(resolved) != os.path.realpath(base_dir):
             raise HTTPException(status_code=403, detail="Access denied")

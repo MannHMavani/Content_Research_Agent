@@ -167,6 +167,28 @@ def test_storage_blocks_symlink_escape(isolated_storage):
     assert client.get("/storage/extracted_frames/cross_ws_frame.jpg").status_code == 403
 
 
+def test_storage_blocks_legacy_flat_symlink_to_sibling_legacy_file(isolated_storage, monkeypatch):
+    sibling_upload = isolated_storage["upload_dir"] / "ws2_legacy.pdf"
+    sibling_upload.write_bytes(b"ws2-legacy-secret")
+    alias_upload = isolated_storage["upload_dir"] / "ws1_alias.pdf"
+    alias_upload.symlink_to(sibling_upload)
+
+    sibling_frame = isolated_storage["frames_dir"] / "ws2_legacy_frame.jpg"
+    sibling_frame.write_bytes(b"ws2-legacy-frame-secret")
+    alias_frame = isolated_storage["frames_dir"] / "ws1_alias_frame.jpg"
+    alias_frame.symlink_to(sibling_frame)
+
+    # Even if workspace 1 owns the alias filename in DB metadata, symlinks must be rejected with 403.
+    mock_allow = AsyncMock(return_value=True)
+    monkeypatch.setattr(app_main, "workspace_owns_storage_file", mock_allow)
+
+    client = _client_with_ws(workspace_id=1)
+    assert client.get("/storage/uploads/ws1_alias.pdf").status_code == 403
+    assert client.get("/storage/ws1_alias.pdf").status_code == 403
+    assert client.get("/storage/extracted_frames/ws1_alias_frame.jpg").status_code == 403
+    mock_allow.assert_not_awaited()
+
+
 def test_storage_legacy_flat_file_checks_db_ownership(isolated_storage, monkeypatch):
     legacy_upload = isolated_storage["upload_dir"] / "old_doc.pdf"
     legacy_upload.write_bytes(b"legacy-pdf")
