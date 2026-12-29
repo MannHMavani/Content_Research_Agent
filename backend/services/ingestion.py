@@ -224,7 +224,7 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
         
     elif ext in [".mp4", ".mov", ".mkv"]:
         from backend.services.multimodal.video_processor import process_video_file
-        chunks = await asyncio.to_thread(process_video_file, file_path)
+        chunks = await asyncio.to_thread(process_video_file, file_path, workspace_id=workspace_id)
         splits = [Document(page_content=c["content"], metadata=c["metadata"]) for c in chunks]
         print(f"Processed video {file_path} into {len(splits)} chunks")
         

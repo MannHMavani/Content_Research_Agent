@@ -1,6 +1,7 @@
 import json
 import re
 import os
+from urllib.parse import unquote
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy import select, insert, update, delete, func, text, or_
 from sqlalchemy.orm import selectinload
@@ -271,6 +272,34 @@ async def get_files_for_workspace(workspace_id: int, conversation_id: int = None
 
 async def get_files_for_conversation(workspace_id: int, conversation_id: int) -> list:
     return await get_files_for_workspace(workspace_id, conversation_id=conversation_id)
+
+
+async def workspace_owns_storage_file(
+    workspace_id: int,
+    filename: str,
+    category: str = "uploads",
+) -> bool:
+    """Return True if any document chunk in `workspace_id` references `filename`."""
+    if not filename:
+        return False
+    async with AsyncSessionLocal() as session:
+        stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
+        res = await session.execute(stmt)
+        for meta in res.scalars():
+            if not isinstance(meta, dict):
+                continue
+            if category == "extracted_frames":
+                frame_url = meta.get("frame_url")
+                frame_path = meta.get("frame_path")
+                if isinstance(frame_url, str) and os.path.basename(unquote(frame_url)) == filename:
+                    return True
+                if isinstance(frame_path, str) and os.path.basename(frame_path) == filename:
+                    return True
+            else:
+                source = meta.get("source")
+                if isinstance(source, str) and os.path.basename(source) == filename:
+                    return True
+    return False
 
 async def check_content_duplicate(
     workspace_id: int, 
