@@ -564,9 +564,14 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
 
     # 3. Physically delete only resolved paths owned by this workspace (or unshared legacy flat files)
     remaining_ws_paths: set[str] = set()
+    remaining_resolved_paths: set[str] = set()
     if conversation_id is not None and owned_paths:
         try:
             remaining_ws_paths = set(await get_document_paths_for_workspace(workspace_id))
+            for rem_path in remaining_ws_paths:
+                rem_info = _resolve_workspace_deletable_path(rem_path, workspace_id)
+                if rem_info is not None:
+                    remaining_resolved_paths.add(rem_info[0])
         except Exception:
             logger.exception("Failed to check remaining workspace paths for workspace %s", workspace_id)
             raise HTTPException(status_code=500, detail="Failed to delete file physically.")
@@ -579,6 +584,8 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
         if resolved_info is None:
             continue
         resolved_path, is_scoped = resolved_info
+        if resolved_path in remaining_resolved_paths:
+            continue
         if not is_scoped and await is_storage_path_referenced_by_other_workspace(
             raw_path,
             exclude_workspace_id=workspace_id,

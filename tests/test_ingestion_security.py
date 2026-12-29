@@ -412,3 +412,33 @@ async def test_extractors_allocate_workspace_scoped_paths(isolated_storage, monk
     assert os.path.commonpath([real_ws3, os.path.realpath(gh_path)]) == real_ws3
     assert os.path.basename(gh_path) == gh_name
     assert os.path.isfile(gh_path)
+
+
+def test_delete_file_preserves_shared_intra_workspace_file_across_path_formats(isolated_storage, monkeypatch):
+    legacy_file = isolated_storage["upload_dir"] / "report.pdf"
+    legacy_file.write_bytes(b"legacy-shared-in-ws1")
+
+    scoped_file = isolated_storage["upload_dir"] / "ws_1" / "abc12345" / "notes.pdf"
+    scoped_file.parent.mkdir(parents=True, exist_ok=True)
+    scoped_file.write_bytes(b"scoped-shared-in-ws1")
+
+    monkeypatch.setattr(ingestion_router, "verify_conversation_owner", AsyncMock(return_value=True))
+    monkeypatch.setattr(ingestion_router, "delete_document_chunks", AsyncMock(return_value=1))
+    monkeypatch.setattr(ingestion_router, "is_storage_path_referenced_by_other_workspace", AsyncMock(return_value=False))
+
+    client = _client_with_ws(workspace_id=1)
+    with patch("backend.database.vector_db.delete_vector_store_documents"):
+        # Case 1: legacy flat file referenced as bare "report.pdf" in conv 1, absolute path in conv 2.
+        monkeypatch.setattr(ingestion_router, "get_document_paths_for_file", AsyncMock(return_value=["report.pdf"]))
+        monkeypatch.setattr(ingestion_router, "get_document_paths_for_workspace", AsyncMock(return_value=[str(legacy_file)]))
+        resp_legacy = client.delete("/ingestion/file", params={"filename": "report.pdf", "conversation_id": 1})
+        assert resp_legacy.status_code == 200, resp_legacy.text
+        assert legacy_file.exists()
+
+        # Case 2: workspace-scoped file referenced relatively in conv 1, absolute path in conv 2.
+        monkeypatch.setattr(ingestion_router, "get_document_paths_for_file", AsyncMock(return_value=["uploads/ws_1/abc12345/notes.pdf"]))
+        monkeypatch.setattr(ingestion_router, "get_document_paths_for_workspace", AsyncMock(return_value=[str(scoped_file)]))
+        resp_scoped = client.delete("/ingestion/file", params={"filename": "notes.pdf", "conversation_id": 1})
+        assert resp_scoped.status_code == 200, resp_scoped.text
+        assert scoped_file.exists()
+
