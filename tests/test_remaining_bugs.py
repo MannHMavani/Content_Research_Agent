@@ -241,3 +241,61 @@ def test_frontend_honest_badges_multifile_and_media_timestamps():
     """
     proc = subprocess.run(["node", "-e", runner], capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == "OK"
+
+
+def test_login_overlay_dark_mode_pill_and_theme_toggle():
+    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert 'id="login-theme-toggle"' in html
+    assert "handleThemeToggle" in html
+    assert "left-[calc(50%+94px)]" in html
+    assert "top-0 -right-32" not in html
+    assert 'color:#0f172a;letter-spacing:-0.5px' not in html
+    assert 'color:#0f172a;" class="dark:text-white"' not in html
+    assert 'text-slate-900 dark:text-white' in html
+
+
+def test_paste_strips_duplicate_extension_and_hashes_utf8_bytes(tmp_path):
+    from unittest.mock import AsyncMock, patch
+    from fastapi.testclient import TestClient
+    import main as app_main
+    from backend.services.deduplication import compute_bytes_sha256, compute_file_sha256
+    from backend.utils.dependencies import get_current_user
+
+    client = TestClient(app_main.app)
+    app_main.app.dependency_overrides[get_current_user] = lambda: {"user_id": 1, "workspace_id": 1}
+    try:
+        saved_paths = []
+        raw_text = "Hello world\n  second line  \n"
+        expected_hash = compute_bytes_sha256(raw_text.encode("utf-8"))
+
+        def _fake_alloc(ws_id, name):
+            p = tmp_path / name
+            saved_paths.append((name, p))
+            return name, str(p)
+
+        seen_hashes = []
+
+        async def _fake_dup(workspace_id, content_hash=None, canonical_url=None, filename=None, conversation_id=None):
+            seen_hashes.append(content_hash)
+            return None
+
+        with (
+            patch("backend.routers.ingestion_router.verify_conversation_owner", new=AsyncMock(return_value=True)),
+            patch("backend.routers.ingestion_router.check_content_duplicate", side_effect=_fake_dup),
+            patch("backend.routers.ingestion_router.allocate_workspace_upload_path", side_effect=_fake_alloc),
+            patch("backend.routers.ingestion_router.create_document_task", new=AsyncMock(return_value=123)),
+            patch("backend.routers.ingestion_router.process_document_background", new=AsyncMock()),
+        ):
+            r = client.post(
+                "/ingestion/paste",
+                json={"filename": "notes.txt", "text": raw_text, "conversation_id": 1},
+            )
+
+        assert r.status_code == 200
+        stored_name, stored_path = saved_paths[0]
+        assert stored_name.startswith("notes_") and stored_name.endswith(".txt")
+        assert ".txt_" not in stored_name
+        assert seen_hashes[0] == expected_hash
+        assert compute_file_sha256(str(stored_path)) == expected_hash
+    finally:
+        app_main.app.dependency_overrides.pop(get_current_user, None)

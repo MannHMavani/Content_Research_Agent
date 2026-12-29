@@ -21,7 +21,7 @@ from backend.utils.file_paths import (
 from backend.utils.responses import success_response
 from backend.services.ingestion import process_document, process_document_background, reset_database
 from backend.services.progress_manager import progress_manager
-from backend.services.deduplication import compute_file_sha256, compute_url_sha256, compute_text_sha256
+from backend.services.deduplication import compute_bytes_sha256, compute_file_sha256, compute_url_sha256, compute_text_sha256
 from backend.services.extractors.web_extractor import extract_web_article
 from backend.services.extractors.youtube_extractor import extract_youtube_transcript
 from backend.services.extractors.github_extractor import extract_github_repo_docs
@@ -262,19 +262,29 @@ async def paste_content(
     if not request.text.strip():
         raise HTTPException(status_code=400, detail="Content cannot be empty")
 
-    # Content Deduplication Pre-Check (SHA-256 on normalized text)
+    # Content Deduplication Pre-Check (exact UTF-8 byte hash matches process_document's compute_file_sha256)
+    raw_bytes = request.text.encode("utf-8")
+    content_hash = compute_bytes_sha256(raw_bytes)
     text_hash = compute_text_sha256(request.text)
     duplicate = await check_content_duplicate(
         workspace_id=workspace_id,
-        content_hash=text_hash,
+        content_hash=content_hash,
         conversation_id=request.conversation_id
     )
+    matched_hash = content_hash
+    if not duplicate and text_hash != content_hash:
+        duplicate = await check_content_duplicate(
+            workspace_id=workspace_id,
+            content_hash=text_hash,
+            conversation_id=request.conversation_id
+        )
+        matched_hash = text_hash
     if duplicate:
         await _link_duplicate_if_needed(
             workspace_id,
             request.conversation_id,
             duplicate,
-            content_hash=text_hash,
+            content_hash=matched_hash,
         )
         logger.info(f"Duplicate pasted content detected. Reusing existing '{duplicate['filename']}'.")
         return success_response(
@@ -289,11 +299,14 @@ async def paste_content(
 
     timestamp = int(time.time())
     base_name = sanitize_filename(request.filename, fallback="pasted_content")
+    stem, ext = os.path.splitext(base_name)
+    if ext.lower() in {".txt", ".md"}:
+        base_name = stem or "pasted_content"
     clean_filename, file_path = allocate_workspace_upload_path(workspace_id, f"{base_name}_{timestamp}.txt")
 
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(request.text)
+        with open(file_path, "wb") as f:
+            f.write(raw_bytes)
             
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(

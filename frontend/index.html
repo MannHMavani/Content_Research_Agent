@@ -582,6 +582,11 @@
 <body class="bg-slate-50 dark:bg-slateDark-950 text-slate-800 dark:text-gray-200 h-screen flex antialiased overflow-hidden font-sans relative transition-colors duration-300">
     <!-- Login Overlay - Premium Split Layout -->
     <div id="login-overlay" class="fixed inset-0 z-50 flex" style="font-family: 'Plus Jakarta Sans', sans-serif;">
+        <!-- Theme toggle reachable on login screen -->
+        <button id="login-theme-toggle" type="button" aria-label="Toggle dark or light theme" class="absolute top-6 right-6 z-40 w-9 h-9 rounded-xl bg-white/80 dark:bg-slate-800/80 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm backdrop-blur-md">
+            <span id="login-theme-dark-icon" class="material-symbols-rounded text-lg hidden">dark_mode</span>
+            <span id="login-theme-light-icon" class="material-symbols-rounded text-lg hidden">light_mode</span>
+        </button>
         
         <!-- LEFT PANEL: High-Tech Branding & Live Interactive Preview -->
         <div class="hidden lg:flex flex-col justify-between w-[55%] relative overflow-hidden" style="background: radial-gradient(circle at 20% 20%, #1e1b4b 0%, #0f172a 50%, #020617 100%);">
@@ -692,7 +697,7 @@
                     <div style="width:40px;height:40px;background:linear-gradient(135deg,#6366f1,#8b5cf6,#d946ef);border-radius:12px;display:flex;align-items:center;justify-content:center;box-shadow:0 0 20px rgba(139,92,246,0.3);">
                         <span class="material-symbols-rounded text-white" style="font-size:20px;">explore</span>
                     </div>
-                    <span style="font-family:'Outfit',sans-serif;font-weight:800;font-size:18px;color:#0f172a;" class="dark:text-white">Content Research Agent</span>
+                    <span style="font-family:'Outfit',sans-serif;font-weight:800;font-size:18px;" class="text-slate-900 dark:text-white">Content Research Agent</span>
                 </div>
 
                 <!-- Main Login Card Container -->
@@ -710,10 +715,10 @@
                     </div>
 
                     <!-- Heading -->
-                    <h2 style="font-family:'Outfit',sans-serif;font-size:28px;font-weight:800;color:#0f172a;letter-spacing:-0.5px;margin-bottom:8px;" class="dark:text-white">
+                    <h2 style="font-family:'Outfit',sans-serif;font-size:28px;font-weight:800;letter-spacing:-0.5px;margin-bottom:8px;" class="text-slate-900 dark:text-white">
                         Welcome back
                     </h2>
-                    <p style="color:#64748b;font-size:14px;margin-bottom:32px;line-height:1.6;" class="dark:text-slate-400">
+                    <p style="font-size:14px;margin-bottom:32px;line-height:1.6;" class="text-slate-500 dark:text-slate-400">
                         Sign in to continue to your research workspace. Your session is protected with end-to-end encryption.
                     </p>
 
@@ -744,7 +749,7 @@
                     </div>
 
                     <!-- Footer -->
-                    <p style="color:#94a3b8;font-size:11px;text-align:center;margin-top:28px;line-height:1.6;" class="dark:text-slate-500">
+                    <p style="font-size:11px;text-align:center;margin-top:28px;line-height:1.6;" class="text-slate-400 dark:text-slate-500">
                         By continuing, you agree to our Terms of Service & Privacy Policy.
                     </p>
                 </div>
@@ -787,7 +792,7 @@
                     </div>
                 </div>
 
-                <div class="absolute top-0 -right-32 animate-[float_6s_ease-in-out_infinite_1.5s]">
+                <div class="absolute top-0 left-[calc(50%+94px)] animate-[float_6s_ease-in-out_infinite_1.5s]">
                     <div class="flex items-center gap-3 px-5 py-2.5 bg-white/80 dark:bg-slate-900/80 backdrop-blur-xl rounded-full border border-slate-200 dark:border-white/10 shadow-[0_10px_30px_rgba(167,139,250,0.1)]">
                         <span class="w-2 h-2 rounded-full bg-purple-400 shadow-[0_0_12px_#a78bfa] animate-pulse"></span>
                         <span class="material-symbols-rounded text-purple-500 text-lg">auto_fix_high</span>
@@ -1233,30 +1238,31 @@
         const themeToggleBtn = document.getElementById('theme-toggle');
         const darkIcon = document.getElementById('theme-toggle-dark-icon');
         const lightIcon = document.getElementById('theme-toggle-light-icon');
+        const loginThemeToggleBtn = document.getElementById('login-theme-toggle');
+        const loginDarkIcon = document.getElementById('login-theme-dark-icon');
+        const loginLightIcon = document.getElementById('login-theme-light-icon');
 
-        // Toggle Icons on startup
-        if (document.documentElement.classList.contains('dark')) {
-            lightIcon.classList.remove('hidden');
-        } else {
-            darkIcon.classList.remove('hidden');
+        function syncThemeIcons() {
+            const isDark = document.documentElement.classList.contains('dark');
+            [lightIcon, loginLightIcon].forEach(el => el && el.classList.toggle('hidden', !isDark));
+            [darkIcon, loginDarkIcon].forEach(el => el && el.classList.toggle('hidden', isDark));
         }
 
-        themeToggleBtn.addEventListener('click', function() {
-            // toggle icons
-            darkIcon.classList.toggle('hidden');
-            lightIcon.classList.toggle('hidden');
-
-            if (document.documentElement.classList.contains('dark')) {
-                document.documentElement.classList.remove('dark');
-                localStorage.setItem('color-theme', 'light');
-            } else {
-                document.documentElement.classList.add('dark');
-                localStorage.setItem('color-theme', 'dark');
-            }
+        function handleThemeToggle() {
+            const isDark = document.documentElement.classList.contains('dark');
+            document.documentElement.classList.toggle('dark', !isDark);
+            localStorage.setItem('color-theme', isDark ? 'light' : 'dark');
+            syncThemeIcons();
             if (typeof applyKnowledgeGraphTheme === 'function') {
                 applyKnowledgeGraphTheme();
             }
-        });
+        }
+
+        syncThemeIcons();
+        themeToggleBtn.addEventListener('click', handleThemeToggle);
+        if (loginThemeToggleBtn) {
+            loginThemeToggleBtn.addEventListener('click', handleThemeToggle);
+        }
 
         // Sidebar Drawer toggle utility
         function toggleSidebar(open) {
