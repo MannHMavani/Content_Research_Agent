@@ -1,12 +1,22 @@
 import json
+import logging
 import re
 import os
+from urllib.parse import unquote
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy import select, insert, update, delete, func, text, or_
 from sqlalchemy.orm import selectinload
 
 from backend.config.settings import settings
 from backend.database.models import User, Workspace, Conversation, Message, Document, KnowledgeGraph, DocumentTask
+from backend.utils.file_paths import (
+    get_workspace_frames_dir,
+    get_workspace_upload_dir,
+    resolve_within_directory,
+)
+
+logger = logging.getLogger(__name__)
 
 engine = create_async_engine(settings.POSTGRES_URL, echo=False)
 AsyncSessionLocal = async_sessionmaker(bind=engine, expire_on_commit=False, class_=AsyncSession)
@@ -67,6 +77,7 @@ async def verify_conversation_owner(conversation_id: int, workspace_id: int) -> 
     return conv["workspace_id"] == workspace_id
 
 async def delete_conversation(conversation_id: int, workspace_id: int):
+    files_to_delete: list[str] = []
     async with AsyncSessionLocal() as session:
         # 1. Query all documents in this workspace to find ones associated with this conversation
         stmt = select(Document).where(Document.workspace_id == workspace_id)
@@ -80,9 +91,10 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
             meta = doc.metadata_json or {}
             if meta.get("conversation_id") == conversation_id:
                 doc_ids_to_delete.append(doc.id)
-                source = meta.get("source", "")
-                if source:
-                    files_to_check.add(source)
+                for key in ("source", "frame_path"):
+                    val = meta.get(key, "")
+                    if isinstance(val, str) and val:
+                        files_to_check.add(val)
 
         # 2. Check if files are used by other conversations in this workspace
         if files_to_check:
@@ -90,21 +102,16 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
             other_sources = set()
             for od in other_docs:
                 m = od.metadata_json or {}
-                s = m.get("source", "")
-                if s:
-                    other_sources.add(s)
-                    other_sources.add(os.path.basename(s))
+                for key in ("source", "frame_path"):
+                    s = m.get(key, "")
+                    if isinstance(s, str) and s:
+                        other_sources.add(s)
+                        other_sources.add(os.path.basename(s))
 
             for file_target in files_to_check:
                 file_name = os.path.basename(file_target)
                 if file_target not in other_sources and file_name not in other_sources:
-                    # Remove physical file if no other documents reference it
-                    cand_path = file_target if os.path.isabs(file_target) else os.path.join(settings.UPLOAD_DIR, file_name)
-                    if os.path.exists(cand_path):
-                        try:
-                            os.remove(cand_path)
-                        except Exception as e:
-                            print(f"Failed to remove physical file {cand_path}: {e}")
+                    files_to_delete.append(file_target)
 
         # 3. Delete Document records & their linked Knowledge Graph triplets
         if doc_ids_to_delete:
@@ -117,12 +124,28 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
         )
         await session.commit()
 
-    # 5. Clean up Chroma vector store for this conversation
+    # 5. Safely delete unreferenced physical files strictly inside allowed storage paths
+    for file_target in files_to_delete:
+        resolved_info = _resolve_workspace_deletable_path(file_target, workspace_id)
+        if resolved_info is None:
+            continue
+        resolved_path, is_scoped = resolved_info
+        if not is_scoped and await is_storage_path_referenced_by_other_workspace(
+            file_target,
+            exclude_workspace_id=workspace_id,
+        ):
+            continue
+        try:
+            os.remove(resolved_path)
+        except OSError:
+            logger.exception("Failed to remove physical file for conversation %s", conversation_id)
+
+    # 6. Clean up Chroma vector store for this conversation
     try:
         from backend.database.vector_db import delete_vector_store_conversation
         delete_vector_store_conversation(conversation_id, workspace_id=workspace_id)
-    except Exception as e:
-        print(f"Failed to delete vector store records for conversation {conversation_id}: {e}")
+    except Exception:
+        logger.exception("Failed to delete vector store records for conversation %s", conversation_id)
 
 
 async def rename_conversation(conversation_id: int, new_title: str, workspace_id: int):
@@ -271,6 +294,256 @@ async def get_files_for_workspace(workspace_id: int, conversation_id: int = None
 
 async def get_files_for_conversation(workspace_id: int, conversation_id: int) -> list:
     return await get_files_for_workspace(workspace_id, conversation_id=conversation_id)
+
+
+_WS_SEGMENT_RE = re.compile(r"(?:^|/)ws_\d+(?:/|$)")
+
+
+def _is_legacy_flat_ref(
+    raw_value: str,
+    base_dir: str,
+    category: str,
+    filename: str,
+    is_url: bool = False,
+) -> bool:
+    """Return True only when `raw_value` refers to a legacy flat file directly inside `base_dir`."""
+    if not isinstance(raw_value, str) or not raw_value:
+        return False
+    value = unquote(unquote(raw_value)) if is_url else raw_value
+    if "\x00" in value or "\\" in value or value.endswith("/"):
+        return False
+    if _WS_SEGMENT_RE.search(value):
+        return False
+    parts = [p for p in value.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
+    if parts[-1] != filename:
+        return False
+    if len(parts) == 1 and not value.startswith("/"):
+        return True
+    if is_url:
+        return parts in ([category, filename], ["storage", category, filename])
+    if os.path.isabs(value):
+        return os.path.realpath(os.path.dirname(value)) == os.path.realpath(base_dir)
+    return parts in ([category, filename], ["storage", category, filename])
+
+
+async def get_document_paths_for_file(
+    filename: str,
+    workspace_id: int,
+    conversation_id: int | None = None,
+) -> list[str]:
+    """Return unique `source` and `frame_path` metadata strings for a file in a workspace."""
+    if not filename:
+        return []
+    paths: list[str] = []
+    seen: set[str] = set()
+    async with AsyncSessionLocal() as session:
+        stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
+        res = await session.execute(stmt)
+        for meta in res.scalars():
+            if not isinstance(meta, dict):
+                continue
+            if conversation_id is not None and meta.get("conversation_id") != conversation_id:
+                continue
+            source = meta.get("source", "")
+            if not isinstance(source, str):
+                source = ""
+            if os.path.basename(source) == filename or source == filename:
+                for key in ("source", "frame_path"):
+                    val = meta.get(key)
+                    if isinstance(val, str) and val and val not in seen:
+                        seen.add(val)
+                        paths.append(val)
+    return paths
+
+
+async def get_document_paths_for_workspace(workspace_id: int) -> list[str]:
+    """Return unique `source` and `frame_path` metadata strings across a workspace."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    async with AsyncSessionLocal() as session:
+        stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
+        res = await session.execute(stmt)
+        for meta in res.scalars():
+            if not isinstance(meta, dict):
+                continue
+            for key in ("source", "frame_path"):
+                val = meta.get(key)
+                if isinstance(val, str) and val and val not in seen:
+                    seen.add(val)
+                    paths.append(val)
+    return paths
+
+
+def _legacy_ref_target(raw_path: str) -> tuple[str, str, str] | None:
+    """If `raw_path` refers to a legacy flat upload or frame, return `(base_dir, category, filename)`."""
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path or "\\" in raw_path:
+        return None
+    if _WS_SEGMENT_RE.search(raw_path):
+        return None
+    parts = [p for p in raw_path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    fname = parts[-1]
+    frames_dir = os.path.join(settings.STORAGE_DIR, "extracted_frames")
+    if os.path.isabs(raw_path):
+        real_dir = os.path.realpath(os.path.dirname(raw_path))
+        if real_dir == os.path.realpath(settings.UPLOAD_DIR):
+            return (settings.UPLOAD_DIR, "uploads", fname)
+        if real_dir == os.path.realpath(frames_dir):
+            return (frames_dir, "extracted_frames", fname)
+        return None
+    if len(parts) == 1:
+        return (settings.UPLOAD_DIR, "uploads", fname)
+    if parts in (["uploads", fname], ["storage", "uploads", fname]):
+        return (settings.UPLOAD_DIR, "uploads", fname)
+    if parts in (["extracted_frames", fname], ["storage", "extracted_frames", fname]):
+        return (frames_dir, "extracted_frames", fname)
+    return None
+
+
+def _resolve_workspace_deletable_path(raw_path: str, workspace_id: int) -> tuple[str, bool] | None:
+    """
+    Resolve a metadata path into a physically deletable file path for `workspace_id`.
+
+    Returns `(resolved_path, is_workspace_scoped)` when pointing to:
+    - a regular file strictly inside `uploads/ws_{workspace_id}/` or `extracted_frames/ws_{workspace_id}/` (`True`), or
+    - a legacy flat regular file directly inside `uploads/` or `extracted_frames/` without any `ws_<id>/` segment (`False`).
+
+    Returns `None` for traversal attempts, symlinks, other workspaces, or disallowed directories.
+    """
+    if not raw_path or not isinstance(raw_path, str) or "\x00" in raw_path or "\\" in raw_path:
+        return None
+
+    frames_dir = os.path.join(settings.STORAGE_DIR, "extracted_frames")
+    real_uploads = os.path.realpath(settings.UPLOAD_DIR)
+    real_frames = os.path.realpath(frames_dir)
+    ws_folder = os.path.basename(get_workspace_upload_dir(workspace_id))
+    expected_ws_uploads = os.path.join(real_uploads, ws_folder)
+    expected_ws_frames = os.path.join(real_frames, ws_folder)
+
+    parts = [p for p in raw_path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+
+    if os.path.isabs(raw_path):
+        raw_joined = raw_path
+    elif len(parts) == 1:
+        raw_joined = os.path.join(settings.UPLOAD_DIR, parts[0])
+    elif parts[0] == "storage" and len(parts) >= 2 and parts[1] in ("uploads", "extracted_frames"):
+        raw_joined = os.path.join(settings.STORAGE_DIR, *parts[1:])
+    elif parts[0] in ("uploads", "extracted_frames") and len(parts) >= 2:
+        raw_joined = os.path.join(settings.STORAGE_DIR, *parts)
+    else:
+        return None
+
+    if os.path.islink(raw_joined):
+        return None
+
+    try:
+        resolved = resolve_within_directory(settings.STORAGE_DIR, raw_joined)
+    except HTTPException:
+        return None
+
+    if not os.path.isfile(resolved):
+        return None
+
+    for ws_base in (expected_ws_uploads, expected_ws_frames):
+        try:
+            if os.path.commonpath([ws_base, resolved]) == ws_base and resolved != ws_base:
+                return (resolved, True)
+        except ValueError:
+            continue
+
+    if _WS_SEGMENT_RE.search(raw_path):
+        return None
+
+    if os.path.dirname(resolved) in (real_uploads, real_frames):
+        return (resolved, False)
+
+    return None
+
+
+async def is_storage_path_referenced_by_other_workspace(
+    path: str,
+    exclude_workspace_id: int,
+) -> bool:
+    """Return True if any document chunk outside `exclude_workspace_id` references `path`."""
+    if not path or not isinstance(path, str):
+        return False
+
+    legacy_target = _legacy_ref_target(path)
+    target_real: str | None = None
+    if "\x00" not in path and "\\" not in path:
+        try:
+            if os.path.isabs(path):
+                target_real = resolve_within_directory(settings.STORAGE_DIR, path)
+            elif legacy_target is not None:
+                target_real = resolve_within_directory(legacy_target[0], legacy_target[2])
+        except HTTPException:
+            target_real = None
+
+    async with AsyncSessionLocal() as session:
+        stmt = select(Document.metadata_json).where(Document.workspace_id != exclude_workspace_id)
+        res = await session.execute(stmt)
+        for meta in res.scalars():
+            if not isinstance(meta, dict):
+                continue
+            for key in ("source", "frame_path"):
+                val = meta.get(key)
+                if not isinstance(val, str) or not val:
+                    continue
+                if val == path:
+                    return True
+                if legacy_target is not None:
+                    base_dir, cat, fname = legacy_target
+                    expected_key = "frame_path" if cat == "extracted_frames" else "source"
+                    if key == expected_key and _is_legacy_flat_ref(val, base_dir, cat, fname, is_url=False):
+                        return True
+                if target_real is not None and "\x00" not in val and "\\" not in val and os.path.isabs(val):
+                    try:
+                        if resolve_within_directory(settings.STORAGE_DIR, val) == target_real:
+                            return True
+                    except HTTPException:
+                        pass
+            if legacy_target is not None and legacy_target[1] == "extracted_frames":
+                base_dir, cat, fname = legacy_target
+                if _is_legacy_flat_ref(meta.get("frame_url"), base_dir, cat, fname, is_url=True):
+                    return True
+    return False
+
+
+async def workspace_owns_storage_file(
+    workspace_id: int,
+    filename: str,
+    category: str = "uploads",
+) -> bool:
+    """Return True if any legacy flat document chunk in `workspace_id` references `filename`."""
+    if not filename:
+        return False
+    if category == "extracted_frames":
+        base_dir = os.path.join(settings.STORAGE_DIR, "extracted_frames")
+        normalized_category = "extracted_frames"
+    else:
+        base_dir = settings.UPLOAD_DIR
+        normalized_category = "uploads"
+
+    async with AsyncSessionLocal() as session:
+        stmt = select(Document.metadata_json).where(Document.workspace_id == workspace_id)
+        res = await session.execute(stmt)
+        for meta in res.scalars():
+            if not isinstance(meta, dict):
+                continue
+            if normalized_category == "extracted_frames":
+                if _is_legacy_flat_ref(meta.get("frame_url"), base_dir, normalized_category, filename, is_url=True):
+                    return True
+                if _is_legacy_flat_ref(meta.get("frame_path"), base_dir, normalized_category, filename, is_url=False):
+                    return True
+            else:
+                if _is_legacy_flat_ref(meta.get("source"), base_dir, normalized_category, filename, is_url=False):
+                    return True
+    return False
 
 async def check_content_duplicate(
     workspace_id: int, 

@@ -1,10 +1,14 @@
+import logging
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from backend.config.settings import settings
 from workos import WorkOSClient
 import jwt
+import secrets
 from datetime import datetime, timedelta, timezone
 from backend.database.database import get_or_create_user, get_user_workspace
+
+logger = logging.getLogger(__name__)
 
 # Initialize WorkOS client using the v9+ SDK
 workos_client = WorkOSClient(
@@ -43,18 +47,53 @@ async def login():
     if not settings.WORKOS_CLIENT_ID or not settings.WORKOS_API_KEY:
         raise HTTPException(status_code=500, detail="WorkOS configuration is missing.")
 
+    state = secrets.token_urlsafe(32)
     authorization_url = workos_client.user_management.get_authorization_url(
         redirect_uri=settings.WORKOS_REDIRECT_URI,
         provider="authkit",
+        state=state,
     )
-    return RedirectResponse(url=authorization_url)
+    response = RedirectResponse(url=authorization_url)
+    response.set_cookie(
+        key="oauth_state",
+        value=state,
+        httponly=True,
+        samesite="lax",
+        secure=settings.COOKIE_SECURE,
+        max_age=600,
+    )
+    return response
 
 @router.get("/callback")
-async def callback(code: str):
+async def callback(request: Request, code: str, state: str | None = None):
     """
     Exchanges the code for a WorkOS profile, generates a JWT, and sets an HttpOnly cookie.
-    Stores the WorkOS access_token in the JWT to enable session revocation on logout.
+    Validates the OAuth state parameter against the short-lived HttpOnly oauth_state cookie.
     """
+    expected_state = request.cookies.get("oauth_state")
+    if (
+        not state
+        or not expected_state
+        or not secrets.compare_digest(
+            state.encode("utf-8"), expected_state.encode("utf-8")
+        )
+    ):
+        error_response = JSONResponse(
+            status_code=400,
+            content={
+                "status": 400,
+                "message": "Invalid or missing OAuth state parameter.",
+                "error": {},
+            },
+        )
+        error_response.delete_cookie(
+            "oauth_state",
+            httponly=True,
+            samesite="lax",
+            secure=settings.COOKIE_SECURE,
+        )
+        return error_response
+
     try:
         # Exchange the authorization code for a user profile using the new SDK
         auth_response = workos_client.user_management.authenticate_with_code(
@@ -94,11 +133,35 @@ async def callback(code: str):
             value=token,
             httponly=True,
             samesite="lax",
+            secure=settings.COOKIE_SECURE,
             max_age=24 * 3600  # 24 hours
         )
+        response.delete_cookie(
+            "oauth_state",
+            httponly=True,
+            samesite="lax",
+            secure=settings.COOKIE_SECURE,
+        )
         return response
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Authentication failed: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Authentication callback failed")
+        error_response = JSONResponse(
+            status_code=400,
+            content={
+                "status": 400,
+                "message": "Authentication failed.",
+                "error": {},
+            },
+        )
+        error_response.delete_cookie(
+            "oauth_state",
+            httponly=True,
+            samesite="lax",
+            secure=settings.COOKIE_SECURE,
+        )
+        return error_response
 
 @router.get("/me")
 async def get_me(request: Request):
@@ -141,5 +204,10 @@ async def logout(request: Request):
     # Clear the local session cookie and redirect to home
     # WorkOS will detect the revoked session and show fresh login next time
     response = RedirectResponse(url="/", status_code=303)
-    response.delete_cookie("session_token")
+    response.delete_cookie(
+        "session_token",
+        secure=settings.COOKIE_SECURE,
+        httponly=True,
+        samesite="lax",
+    )
     return response

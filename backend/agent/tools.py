@@ -146,9 +146,11 @@ insight_prompt = PromptTemplate.from_template(
 insight_chain = insight_prompt | llm | StrOutputParser()
 
 # --- 6. Deep Research Mode Prompt & Chain ---
+deep_research_llm = get_llm(streaming=True, max_tokens=3072)
+
 deep_research_prompt = PromptTemplate.from_template(
     """You are a Principal Research Analyst and Strategic Advisor.
-    Your task is to conduct an authoritative, multi-hop deep research investigation and synthesize an executive-grade briefing report.
+    Your task is to conduct a concise, strictly grounded multi-hop deep research briefing report.
 
     Chat History:
     {chat_history}
@@ -162,18 +164,25 @@ deep_research_prompt = PromptTemplate.from_template(
     Consolidated Multi-Source Evidence (Workspace Files, Knowledge Graph, and Web Intelligence):
     {context}
 
+    Grounding & Honesty Rules (STRICT):
+    - ONLY attribute a technology, component, control, configuration, or metric to the workspace if it is explicitly stated in the Consolidated Multi-Source Evidence above.
+    - NEVER invent, assume, or imply that unmentioned technologies (e.g., databases, queues, logging stacks, encryption modes) exist in the workspace.
+    - Clearly separate **Observed in Workspace Docs** from **External / Recommended (Not in Docs)**. Any suggestion not backed by an explicit citation must be explicitly labeled `[Recommended — Not in Workspace Docs]`.
+    - If evidence is insufficient for a dimension, state "Not documented in provided evidence" instead of speculating.
+    - Length & Table Budget: Keep the entire report crisp (~900-1,200 words) so every section completes cleanly without truncation. Limit any Markdown comparison table to at most 4-5 concise columns.
+
     Report Structure & Guidelines:
     1. **Executive Summary & Definitive Verdict**:
-       - Provide a crisp, high-level synthesis addressing the core research question directly.
+       - Provide a crisp synthesis addressing the core research question directly.
        - Highlight the central finding, core tradeoffs, and primary strategic takeaway.
 
     2. **In-Depth Analysis & Key Drivers**:
        - Deconstruct findings across the investigated dimensions and sub-questions.
-       - Explicitly integrate internal workspace facts alongside external industry benchmarks.
-       - Highlight nuances, tensions, or conflicting claims between internal documentation and external standards.
+       - Distinguish **Observed in Workspace Docs** (with citations) from **External Benchmarks / Recommendations** (explicitly labeled).
+       - Highlight nuances, tensions, or gaps between internal documentation and external standards.
 
     3. **Comparative Analysis / Trade-Off Matrix**:
-       - Provide a well-structured, responsive Markdown comparison table evaluating alternatives, architectures, or scenarios.
+       - Provide a concise Markdown comparison table (max 4-5 columns) evaluating alternatives, architectures, or scenarios.
        - Table rules:
          • Keep cell content balanced, concise, and legible.
          • Use consistent bullet points (`• `) across all multi-item cells.
@@ -188,9 +197,9 @@ deep_research_prompt = PromptTemplate.from_template(
        - For external web citations, format as markdown links: `[Source: Title](url)`.
 
     5. **Strategic Recommendations & Next Steps**:
-       - Deliver prioritized, concrete recommendations with actionable steps and risk mitigations.
+       - Deliver prioritized, concrete recommendations labeled `[Recommended — Not in Workspace Docs]` whenever they propose additions beyond the provided context.
 
     Format the entire report in clean, professional GitHub-flavored Markdown.
     """
 )
-deep_research_chain = deep_research_prompt | llm | StrOutputParser()
+deep_research_chain = deep_research_prompt | deep_research_llm | StrOutputParser()

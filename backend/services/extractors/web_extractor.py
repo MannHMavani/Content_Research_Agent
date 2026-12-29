@@ -1,46 +1,114 @@
+import logging
 import os
 import re
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
 from backend.config.settings import settings
-from backend.utils.ssrf_guard import validate_public_url
+from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_filename
+from backend.utils.ssrf_guard import validate_public_url_async
+
+logger = logging.getLogger(__name__)
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+ALLOWED_CONTENT_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
+MAX_HTML_BYTES = 10 * 1024 * 1024
 
-async def extract_web_article(url: str) -> tuple[str, str]:
+
+async def fetch_html_safely(
+    url: str,
+    headers: dict,
+    max_redirects: int = 5,
+    max_bytes: int = MAX_HTML_BYTES,
+) -> tuple[str, str]:
+    """
+    Fetches an HTML/text page while re-validating every redirect hop against the
+    SSRF guard, enforcing an allowed Content-Type, and capping streamed body size.
+    Returns: (final_url, html_text)
+    """
+    current_url = url
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            for hop in range(max_redirects + 1):
+                current_url = await validate_public_url_async(current_url)
+                async with client.stream("GET", current_url, headers=headers) as resp:
+                    if resp.status_code in REDIRECT_STATUS_CODES:
+                        if hop >= max_redirects:
+                            raise HTTPException(status_code=400, detail="Too many redirects.")
+                        location = resp.headers.get("location") or resp.headers.get("Location")
+                        if not location or not location.strip():
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Redirect response missing Location header.",
+                            )
+                        current_url = urljoin(current_url, location.strip())
+                        continue
+
+                    if resp.status_code >= 400:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Target webpage returned HTTP status {resp.status_code}.",
+                        )
+
+                    raw_content_type = resp.headers.get("content-type") or resp.headers.get("Content-Type") or ""
+                    content_type = raw_content_type.split(";", 1)[0].strip().lower()
+                    if content_type not in ALLOWED_CONTENT_TYPES:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Unsupported content type for web extraction.",
+                        )
+
+                    raw_content_length = resp.headers.get("content-length") or resp.headers.get("Content-Length")
+                    if raw_content_length:
+                        try:
+                            if int(raw_content_length) > max_bytes:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail="Webpage response exceeds maximum allowed size.",
+                                )
+                        except ValueError:
+                            pass
+
+                    chunks = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        if len(chunks) + len(chunk) > max_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail="Webpage response exceeds maximum allowed size.",
+                            )
+                        chunks.extend(chunk)
+
+                    encoding = resp.encoding or "utf-8"
+                    return current_url, chunks.decode(encoding, errors="replace")
+
+        raise HTTPException(status_code=400, detail="Too many redirects.")
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Webpage request timed out after 15 seconds.")
+    except Exception as e:
+        logger.warning("Failed to fetch webpage %s: %s", current_url, e)
+        raise HTTPException(status_code=400, detail="Failed to fetch webpage.")
+
+
+async def extract_web_article(url: str, workspace_id: int | None = None) -> tuple[str, str]:
     """
     Scrapes a public web article or documentation page, cleans it of ads/navigation,
     converts it to structured Markdown, and writes it to the uploads directory.
     Returns: (clean_filename, file_path)
     """
-    validated_url = validate_public_url(url)
-    parsed = urlparse(validated_url)
-    domain = parsed.netloc.replace("www.", "")
-
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            resp = await client.get(validated_url, headers=headers)
-            if resp.status_code >= 400:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Target webpage returned HTTP status {resp.status_code}."
-                )
-            html_content = resp.text
-    except HTTPException:
-        raise
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail="Webpage request timed out after 15 seconds.")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to fetch webpage: {str(e)}")
+    final_url, html_content = await fetch_html_safely(url, headers=headers)
+    parsed = urlparse(final_url)
+    domain = parsed.netloc.replace("www.", "")
 
     soup = BeautifulSoup(html_content, "html.parser")
 
@@ -84,7 +152,7 @@ async def extract_web_article(url: str) -> tuple[str, str]:
     
     # Title & Frontmatter
     markdown_lines.append(f"# {title}\n")
-    markdown_lines.append(f"> **Source URL**: [{validated_url}]({validated_url})")
+    markdown_lines.append(f"> **Source URL**: [{final_url}]({final_url})")
     markdown_lines.append(f"> **Domain**: `{domain}`")
     markdown_lines.append(f"> **Extracted**: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}")
     if meta_desc:
@@ -130,7 +198,7 @@ async def extract_web_article(url: str) -> tuple[str, str]:
     if len(full_markdown) < 150:
         # Fallback if container was too aggressive
         full_text = main_container.get_text(separator="\n\n", strip=True)
-        full_markdown = f"# {title}\n\n> Source: {validated_url}\n\n{full_text}"
+        full_markdown = f"# {title}\n\n> Source: {final_url}\n\n{full_text}"
 
     # 5. Save to Upload Directory
     safe_slug = re.sub(r'[^a-zA-Z0-9_\-]', '_', title)[:40].strip('_').lower()
@@ -138,8 +206,12 @@ async def extract_web_article(url: str) -> tuple[str, str]:
     timestamp = int(time.time())
     clean_filename = f"web_{clean_domain}_{safe_slug}_{timestamp}.md"
 
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
+    if workspace_id is not None:
+        clean_filename, file_path = allocate_workspace_upload_path(workspace_id, clean_filename)
+    else:
+        clean_filename = sanitize_filename(clean_filename)
+        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+        file_path = os.path.join(settings.UPLOAD_DIR, clean_filename)
 
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(full_markdown)

@@ -1,3 +1,4 @@
+import logging
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Path, Query, Depends, WebSocket, WebSocketDisconnect
 from backend.schemas.api_models import ChatRequest, CreateConversationRequest, RenameConversationRequest
@@ -11,6 +12,8 @@ from backend.database.database import (
 from langchain_core.messages import HumanMessage, AIMessage
 from backend.utils.dependencies import get_current_user, get_current_user_ws
 from backend.services.auto_titling import maybe_auto_title_conversation
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/tools", 
@@ -78,9 +81,9 @@ async def run_agent(message: str, force_mode: str = None, conversation_id: int =
         )
     except HTTPException:
         raise
-    except Exception as e:
-        print(f"Error executing agent: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Error executing agent for workspace %s", workspace_id)
+        raise HTTPException(status_code=500, detail="Failed to process request.")
 
 # --- 1. Conversations API Endpoints ---
 @router.post("/conversations")
@@ -255,9 +258,9 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                             gen = output["generation"]
                             if not full_response and isinstance(gen, str):
                                 full_response = gen
-            except Exception as e:
-                print(f"Error executing agent stream: {e}")
-                await websocket.send_json({"type": "error", "message": f"Execution error: {str(e)}"})
+            except Exception:
+                logger.exception("Error executing agent stream for workspace %s", workspace_id)
+                await websocket.send_json({"type": "error", "message": "An internal error occurred while processing your request."})
                 continue
 
             # Save to DB if conversation is valid
@@ -277,9 +280,9 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
             await websocket.send_json({"type": "end", "text": full_response})
 
     except WebSocketDisconnect:
-        print(f"WebSocket disconnected for workspace: {workspace_id}")
-    except Exception as e:
-        print(f"WebSocket processing error: {e}")
+        logger.info("WebSocket disconnected for workspace: %s", workspace_id)
+    except Exception:
+        logger.exception("WebSocket processing error for workspace %s", workspace_id)
 
 # --- 2. Main Auto-Routing Endpoint ---
 @router.post("/chat")

@@ -6,7 +6,76 @@ let currentConversationId = null;
 let chatSocket = null;
 let activeStreamMessageId = null;
 let activeStreamText = "";
+let activeStreamStepperSteps = [];
 let activeLoadingId = null;
+
+// ==========================================
+// 0. XSS SANITIZATION HELPERS
+// ==========================================
+const ALLOWED_SANITIZE_URI_REGEXP = /^(?:(?:https?|media):|\/(?![/\\])|#)/i;
+const BLOCKED_DATA_URI_ATTRS = new Set(['src', 'href', 'xlink:href', 'action', 'formaction', 'poster']);
+const _domPurifyHookedInstances = new WeakSet();
+
+function escapeHtml(value) {
+    if (value === null || value === undefined) return "";
+    return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+function sanitizeUrl(rawUrl) {
+    if (rawUrl === null || rawUrl === undefined) return "";
+    const trimmed = String(rawUrl).trim();
+    if (!trimmed) return "";
+    // Strip control characters and ASCII whitespace before scheme checks (blocks java\tscript:)
+    const stripped = trimmed.replace(/[\u0000-\u0020\u007f]+/g, "");
+    if (!stripped) return "";
+    if (stripped.startsWith("/") && !stripped.startsWith("//") && !stripped.startsWith("/\\")) {
+        return trimmed;
+    }
+    const schemeMatch = stripped.match(/^([a-z][a-z0-9+.-]*):/i);
+    if (schemeMatch) {
+        const scheme = schemeMatch[1].toLowerCase();
+        if (scheme === "http" || scheme === "https" || scheme === "media") {
+            return trimmed;
+        }
+        return "";
+    }
+    return "";
+}
+
+function ensureDomPurifyHooks(purify) {
+    if (!purify || typeof purify.addHook !== "function" || _domPurifyHookedInstances.has(purify)) {
+        return;
+    }
+    purify.addHook('uponSanitizeAttribute', (node, data) => {
+        const attrName = (data && typeof data.attrName === "string") ? data.attrName.toLowerCase() : "";
+        if (!BLOCKED_DATA_URI_ATTRS.has(attrName)) return;
+        const rawValue = (data && typeof data.attrValue === "string") ? data.attrValue : "";
+        const normalized = rawValue.replace(/[\u0000-\u0020\u007f]+/g, "");
+        if (/^data:/i.test(normalized)) {
+            data.keepAttr = false;
+        }
+    });
+    _domPurifyHookedInstances.add(purify);
+}
+
+function sanitizeHtml(html) {
+    if (html === null || html === undefined) return "";
+    const raw = String(html);
+    if (typeof DOMPurify !== "undefined" && typeof DOMPurify.sanitize === "function") {
+        ensureDomPurifyHooks(DOMPurify);
+        return DOMPurify.sanitize(raw, {
+            ALLOWED_URI_REGEXP: ALLOWED_SANITIZE_URI_REGEXP,
+            FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form'],
+            FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onanimationstart']
+        });
+    }
+    return escapeHtml(raw);
+}
 
 // Inject cursor typing styles dynamically
 (function injectCursorStyles() {
@@ -97,8 +166,6 @@ function connectWebSocket() {
     chatSocket.onerror = (error) => {
         console.error("WebSocket error:", error);
     };
-
-    let activeStreamStepperSteps = [];
 
     chatSocket.onmessage = (event) => {
         try {
@@ -562,11 +629,19 @@ function showToast(message, type = "info") {
     };
     const icon = { success: "check_circle", error: "error", info: "info" };
 
-    toast.className = `flex items-center gap-3 px-4 py-3 rounded-xl border ${colors[type]} shadow-lg min-w-[300px] transform transition-all duration-300 translate-x-full opacity-0`;
-    toast.innerHTML = `
-        <span class="material-symbols-rounded text-lg">${icon[type]}</span>
-        <p class="text-xs font-semibold">${message}</p>
-    `;
+    const safeType = Object.prototype.hasOwnProperty.call(colors, type) ? type : "info";
+    toast.className = `flex items-center gap-3 px-4 py-3 rounded-xl border ${colors[safeType]} shadow-lg min-w-[300px] transform transition-all duration-300 translate-x-full opacity-0`;
+
+    const iconEl = document.createElement("span");
+    iconEl.className = "material-symbols-rounded text-lg";
+    iconEl.textContent = icon[safeType];
+
+    const messageEl = document.createElement("p");
+    messageEl.className = "text-xs font-semibold";
+    messageEl.textContent = message;
+
+    toast.appendChild(iconEl);
+    toast.appendChild(messageEl);
 
     container.appendChild(toast);
 
@@ -616,7 +691,7 @@ function addFileCard(filename) {
         </div>
         <div class="flex-1 min-w-0">
             <div class="flex items-center gap-1.5">
-                <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate pr-6" title="${filename}">${meta.cleanName}</p>
+                <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate pr-6" title="${escapeHtml(filename)}">${escapeHtml(meta.cleanName)}</p>
             </div>
             <div class="flex items-center gap-1.5 mt-0.5">
                 <span class="text-[8.5px] font-bold px-1.5 py-0.2 rounded-md ${meta.tagBg} uppercase tracking-wider">${meta.tag}</span>
@@ -625,12 +700,16 @@ function addFileCard(filename) {
                 </span>
             </div>
         </div>
-        <button onclick="deleteFileWorkspace(event, '${filename}', this.closest('.glass-card'))" 
-                class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 opacity-0 group-hover/card:opacity-100 transition-all duration-200" 
+        <button type="button"
+                class="delete-file-btn absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 opacity-0 group-hover/card:opacity-100 transition-all duration-200" 
                 title="Remove File">
             <span class="material-symbols-rounded text-base">delete</span>
         </button>
     `;
+    const deleteBtn = card.querySelector(".delete-file-btn");
+    if (deleteBtn) {
+        deleteBtn.addEventListener("click", (e) => deleteFileWorkspace(e, filename, card));
+    }
     list.appendChild(card);
     card.scrollIntoView({ behavior: 'smooth', block: 'end' });
 }
@@ -677,8 +756,8 @@ async function deleteFileWorkspace(event, filename, cardElement) {
                     <span class="material-symbols-rounded ${iconColor} text-lg">${icon}</span>
                 </div>
                 <div class="min-w-0 flex-1">
-                    <p class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${cleanName}</p>
-                    <p class="text-[10px] text-slate-400 dark:text-slate-500 font-mono truncate mt-0.5">${filename}</p>
+                    <p class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title="${escapeHtml(filename)}">${escapeHtml(cleanName)}</p>
+                    <p class="text-[10px] text-slate-400 dark:text-slate-500 font-mono truncate mt-0.5">${escapeHtml(filename)}</p>
                 </div>
             </div>
         `,
@@ -972,7 +1051,7 @@ function trackIngestionProgress(taskId, filename) {
                     <div class="w-6 h-6 rounded-lg ${meta.tagBg} flex items-center justify-center shrink-0 shadow-2xs">
                         <span class="material-symbols-rounded ${meta.iconColor} text-sm">${meta.icon}</span>
                     </div>
-                    <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${meta.cleanName}</p>
+                    <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title="${escapeHtml(filename)}">${escapeHtml(meta.cleanName)}</p>
                 </div>
                 <span class="task-pct px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/60 dark:border-indigo-500/20 text-[10px] font-mono font-bold text-indigo-600 dark:text-indigo-400 shrink-0">5%</span>
             </div>
@@ -1824,8 +1903,8 @@ function renderLiveStepper(container, steps) {
             <div class="flex items-start gap-2.5 transition-all duration-300">
                 ${iconHtml}
                 <div class="min-w-0 flex-1">
-                    <p class="text-xs ${titleClass} leading-tight">${step.title}</p>
-                    ${step.detail ? `<p class="text-[11px] ${detailClass} mt-0.5 leading-snug break-words whitespace-pre-line">${step.detail}</p>` : ''}
+                    <p class="text-xs ${titleClass} leading-tight">${escapeHtml(step.title)}</p>
+                    ${step.detail ? `<p class="text-[11px] ${detailClass} mt-0.5 leading-snug break-words whitespace-pre-line">${escapeHtml(step.detail)}</p>` : ''}
                 </div>
             </div>
         `;
@@ -1869,8 +1948,8 @@ function finalizeResearchStepper(msgId) {
         <div class="flex items-start gap-2.5 py-1.5 border-b border-slate-100 dark:border-white/5 last:border-0">
             <span class="material-symbols-rounded text-emerald-500 text-sm shrink-0 mt-0.5">check_circle</span>
             <div class="min-w-0 flex-1">
-                <p class="text-xs font-semibold text-slate-700 dark:text-slate-200">${step.title}</p>
-                ${step.detail ? `<p class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 whitespace-pre-line">${step.detail}</p>` : ''}
+                <p class="text-xs font-semibold text-slate-700 dark:text-slate-200">${escapeHtml(step.title)}</p>
+                ${step.detail ? `<p class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 whitespace-pre-line">${escapeHtml(step.detail)}</p>` : ''}
             </div>
         </div>
     `).join("");
@@ -2010,7 +2089,7 @@ function renderMarkdownWithTables(text) {
             return `<div class="table-responsive-wrapper">${match}</div>`;
         });
     }
-    return html;
+    return sanitizeHtml(html);
 }
 
 function renderStreamContent(div, text, isDone) {
@@ -2104,26 +2183,75 @@ function prepareMarkdownText(text) {
         cleaned = match[1].trim();
     }
     
-    // Pre-process markdown images: replace unencoded spaces and fix relative storage paths
-    return cleaned.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (match, alt, url) => {
-        let cleanUrl = url.trim().replace(/ /g, '%20');
-        if (!cleanUrl.startsWith('http') && !cleanUrl.startsWith('/storage/') && !cleanUrl.startsWith('/static/')) {
+    // Pre-process markdown images with balanced parentheses so payloads like javascript:alert(1) are captured completely
+    let result = "";
+    let idx = 0;
+    while (idx < cleaned.length) {
+        const imgStart = cleaned.indexOf("![", idx);
+        if (imgStart === -1) {
+            result += cleaned.slice(idx);
+            break;
+        }
+        const altEnd = cleaned.indexOf("](", imgStart + 2);
+        if (altEnd === -1) {
+            result += cleaned.slice(idx);
+            break;
+        }
+        const alt = cleaned.slice(imgStart + 2, altEnd);
+        if (alt.includes("]") || alt.includes("\n")) {
+            result += cleaned.slice(idx, imgStart + 2);
+            idx = imgStart + 2;
+            continue;
+        }
+        let p = altEnd + 2;
+        let depth = 1;
+        while (p < cleaned.length && depth > 0) {
+            if (cleaned[p] === "\\") {
+                p += 2;
+                continue;
+            }
+            if (cleaned[p] === "(") depth++;
+            else if (cleaned[p] === ")") depth--;
+            p++;
+        }
+        if (depth !== 0) {
+            result += cleaned.slice(idx);
+            break;
+        }
+        result += cleaned.slice(idx, imgStart);
+        const rawUrl = cleaned.slice(altEnd + 2, p - 1);
+        let cleanUrl = rawUrl.trim().replace(/ /g, '%20');
+        // Reject explicit unsafe schemes (e.g., javascript:, data:, vbscript:) before relative path normalization
+        const schemeMatch = cleanUrl.replace(/[\u0000-\u0020\u007f]+/g, '').match(/^([a-z][a-z0-9+.-]*):/i);
+        if (schemeMatch) {
+            cleanUrl = sanitizeUrl(cleanUrl);
+        } else if (cleanUrl.startsWith('//') || cleanUrl.startsWith('/\\')) {
+            cleanUrl = '';
+        } else if (!cleanUrl.startsWith('/storage/') && !cleanUrl.startsWith('/static/')) {
             if (cleanUrl.startsWith('/')) {
                 cleanUrl = cleanUrl.substring(1);
             }
-            cleanUrl = '/storage/' + cleanUrl;
+            cleanUrl = sanitizeUrl('/storage/' + cleanUrl);
+        } else {
+            cleanUrl = sanitizeUrl(cleanUrl);
         }
-        return `![${alt}](${cleanUrl})`;
-    });
+        if (cleanUrl) {
+            result += `![${alt}](${cleanUrl})`;
+        }
+        idx = p;
+    }
+    return result;
 }
 
 function openImageModal(src, alt) {
+    const safeSrc = sanitizeUrl(src);
+    if (!safeSrc) return;
     const modal = document.getElementById("image-modal");
     const img = document.getElementById("image-modal-img");
     const caption = document.getElementById("image-modal-caption");
     if (!modal || !img) return;
 
-    img.src = src;
+    img.src = safeSrc;
     caption.textContent = alt || "Keyframe Image";
     modal.classList.remove("hidden");
     setTimeout(() => {
@@ -2148,7 +2276,7 @@ function appendMessage(role, text) {
     div.className = `msg-animate flex gap-4 max-w-5xl mx-auto ${isBot ? "" : "flex-row-reverse"}`;
     
     const processedText = isBot ? prepareMarkdownText(text) : text;
-    const contentHtml = isBot ? renderMarkdownWithTables(processedText) : text.replace(/\n/g, '<br>');
+    const contentHtml = isBot ? renderMarkdownWithTables(processedText) : escapeHtml(text).replace(/\n/g, '<br>');
 
     div.innerHTML = `
         <div class="w-9 h-9 rounded-xl ${isBot ? "bg-brand-500/10 border border-brand-500/20 text-brand-500 dark:text-brand-400" : "bg-slate-800 border border-white/5 text-slate-300"} flex items-center justify-center flex-shrink-0 shadow-md">
@@ -2692,7 +2820,7 @@ function openKgNodeInspector(node) {
                     ${node.sources.map(s => `
                         <span class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/5 font-mono text-[10px]">
                             <span class="material-symbols-rounded text-xs text-brand-500">description</span>
-                            ${s}
+                            ${escapeHtml(s)}
                         </span>
                     `).join('')}
                 </div>
@@ -2703,20 +2831,20 @@ function openKgNodeInspector(node) {
     content.innerHTML = `
         <div>
             <div class="flex items-center justify-between mb-1">
-                <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-600 dark:text-brand-400 border border-brand-500/20">${node.group}</span>
-                <span class="text-[11px] font-mono text-slate-500">Degree: ${node.degree}</span>
+                <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-600 dark:text-brand-400 border border-brand-500/20">${escapeHtml(node.group)}</span>
+                <span class="text-[11px] font-mono text-slate-500">Degree: ${escapeHtml(node.degree)}</span>
             </div>
-            <h3 class="text-base font-bold text-slate-900 dark:text-slate-100 font-display break-words">${node.label}</h3>
+            <h3 class="text-base font-bold text-slate-900 dark:text-slate-100 font-display break-words">${escapeHtml(node.label)}</h3>
         </div>
 
         <div class="grid grid-cols-2 gap-2 text-center">
             <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/60 dark:border-white/5">
                 <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 block uppercase">Incoming</span>
-                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${node.in_degree}</span>
+                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${escapeHtml(node.in_degree)}</span>
             </div>
             <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/60 dark:border-white/5">
                 <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 block uppercase">Outgoing</span>
-                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${node.out_degree}</span>
+                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${escapeHtml(node.out_degree)}</span>
             </div>
         </div>
 
@@ -2727,8 +2855,8 @@ function openKgNodeInspector(node) {
             <div class="space-y-1.5 max-h-40 overflow-y-auto pr-1">
                 ${outgoing.length > 0 ? outgoing.map(e => `
                     <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/50 dark:border-white/5 text-[11px]">
-                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${e.predicate}]</span>
-                        <span class="text-slate-700 dark:text-slate-300"> → ${e.to}</span>
+                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${escapeHtml(e.predicate)}]</span>
+                        <span class="text-slate-700 dark:text-slate-300"> → ${escapeHtml(e.to)}</span>
                     </div>
                 `).join('') : '<span class="text-slate-400 italic text-[11px]">No outgoing connections</span>'}
             </div>
@@ -2739,8 +2867,8 @@ function openKgNodeInspector(node) {
             <div class="space-y-1.5 max-h-40 overflow-y-auto pr-1">
                 ${incoming.length > 0 ? incoming.map(e => `
                     <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/50 dark:border-white/5 text-[11px]">
-                        <span class="text-slate-700 dark:text-slate-300">${e.from} → </span>
-                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${e.predicate}]</span>
+                        <span class="text-slate-700 dark:text-slate-300">${escapeHtml(e.from)} → </span>
+                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${escapeHtml(e.predicate)}]</span>
                     </div>
                 `).join('') : '<span class="text-slate-400 italic text-[11px]">No incoming connections</span>'}
             </div>
@@ -2761,9 +2889,9 @@ function openKgEdgeInspector(edge) {
         <div>
             <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20">Relationship</span>
             <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100 font-display mt-2 break-words">
-                ${edge.from}
-                <span class="text-brand-500 block font-normal text-xs my-1">-- [ ${edge.predicate} ] --></span>
-                ${edge.to}
+                ${escapeHtml(edge.from)}
+                <span class="text-brand-500 block font-normal text-xs my-1">-- [ ${escapeHtml(edge.predicate)} ] --></span>
+                ${escapeHtml(edge.to)}
             </h3>
         </div>
 
@@ -2772,7 +2900,7 @@ function openKgEdgeInspector(edge) {
                 <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Source Document</label>
                 <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/5 font-mono text-[11px]">
                     <span class="material-symbols-rounded text-xs text-brand-500">description</span>
-                    ${edge.source_doc}
+                    ${escapeHtml(edge.source_doc)}
                 </span>
             </div>
         ` : ''}
@@ -2781,7 +2909,7 @@ function openKgEdgeInspector(edge) {
             <div>
                 <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Document Chunk Excerpt</label>
                 <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-white/5 text-[11px] text-slate-600 dark:text-slate-300 font-mono leading-relaxed whitespace-pre-wrap">
-                    ${edge.snippet}
+                    ${escapeHtml(edge.snippet)}
                 </div>
             </div>
         ` : ''}

@@ -3,9 +3,11 @@ import re
 import json
 import asyncio
 from typing import Literal, List, Dict, Any
+from urllib.parse import quote
 from tavily import TavilyClient
 from langgraph.graph import StateGraph, END
 from langchain_core.callbacks.manager import adispatch_custom_event
+from backend.config.settings import settings
 from backend.models.state import AgentState
 from backend.database.retriever import get_retriever
 from backend.agent.tools import (
@@ -180,6 +182,26 @@ Query: {question}
 
 
 
+def _derive_storage_url(source_path: str, filename: str, metadata: dict | None = None) -> str:
+    """Return a workspace-scoped /storage/... URL when derivable, else /storage/{filename}."""
+    if metadata:
+        frame_url = metadata.get("frame_url")
+        if isinstance(frame_url, str) and frame_url.startswith("/storage/"):
+            return frame_url
+    if source_path and os.path.isabs(source_path):
+        try:
+            real_storage = os.path.realpath(settings.STORAGE_DIR)
+            real_source = os.path.realpath(source_path)
+            if os.path.commonpath([real_storage, real_source]) == real_storage and real_source != real_storage:
+                rel_path = os.path.relpath(real_source, real_storage)
+                parts = [quote(part) for part in rel_path.split(os.sep) if part and part != "."]
+                if len(parts) >= 2 and parts[0] in ("uploads", "extracted_frames"):
+                    return "/storage/" + "/".join(parts)
+        except ValueError:
+            pass
+    return f"/storage/{quote(filename)}"
+
+
 async def retrieve_node(state: AgentState):
     """
     Queries the vectorless database to retrieve relevant document chunks or multimodal segments.
@@ -204,7 +226,8 @@ async def retrieve_node(state: AgentState):
         
         # Multimodal formatting for LLM prompt context injection
         if media_type == "image":
-            entry = f"Source: {filename} (Image File, available at URL: /storage/{filename})\nContent: {d.page_content}"
+            image_url = _derive_storage_url(source_path, filename, d.metadata)
+            entry = f"Source: {filename} (Image File, available at URL: {image_url})\nContent: {d.page_content}"
         elif media_type == "audio":
             t = d.metadata.get("timestamp", "00:00")
             entry = f"Source: {filename} (Audio Segment at {t})\nContent: {d.page_content}"
@@ -479,7 +502,8 @@ async def parallel_investigator_node(state: AgentState):
                     content_text = content_text[:650] + "..."
 
                 if media_type == "image":
-                    entry = f"Source: {fn} (Image File, URL: /storage/{fn})\nContent: {content_text}"
+                    image_url = _derive_storage_url(src, fn, d.metadata)
+                    entry = f"Source: {fn} (Image File, URL: {image_url})\nContent: {content_text}"
                 elif media_type == "video":
                     t = d.metadata.get("timestamp", "00:00")
                     frame_url = d.metadata.get("frame_url", "")

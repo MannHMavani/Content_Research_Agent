@@ -4,8 +4,9 @@ import glob
 from backend.config.settings import settings
 from backend.services.multimodal.audio_processor import process_audio_file, format_timestamp
 from backend.services.multimodal.image_processor import caption_image_with_vision
+from backend.utils.file_paths import get_workspace_frames_dir
 
-def process_video_file(file_path: str) -> list:
+def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
     """
     Ingests a video file, extracts mono audio and transcribes it via Whisper,
     extracts visual keyframes every 10 seconds and captions them via local BLIP,
@@ -22,7 +23,12 @@ def process_video_file(file_path: str) -> list:
     
     # 1. Setup paths inside the persistent storage
     temp_dir = os.path.join(settings.STORAGE_DIR, "temp")
-    frames_dir = os.path.join(settings.STORAGE_DIR, "extracted_frames")
+    if workspace_id is not None:
+        frames_dir = get_workspace_frames_dir(workspace_id)
+        ws_segment = f"{os.path.basename(frames_dir)}/"
+    else:
+        frames_dir = os.path.join(settings.STORAGE_DIR, "extracted_frames")
+        ws_segment = ""
     os.makedirs(temp_dir, exist_ok=True)
     os.makedirs(frames_dir, exist_ok=True)
     
@@ -100,7 +106,7 @@ def process_video_file(file_path: str) -> list:
                 from backend.services.multimodal.image_processor import extract_text_via_local_ocr
                 caption = extract_text_via_local_ocr(frame_path)
                 
-            relative_frame_url = f"/storage/extracted_frames/{quote(os.path.basename(frame_path))}"
+            relative_frame_url = f"/storage/extracted_frames/{ws_segment}{quote(os.path.basename(frame_path))}"
             content_text = (
                 f"Video Visual Frame ({filename}) at [{timestamp_str}]:\n"
                 f"Frame Image URL: {relative_frame_url}\n"
