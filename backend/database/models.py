@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime, JSON
+from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime, JSON, UniqueConstraint
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import declarative_base, relationship
 from sqlalchemy.sql import func
@@ -65,6 +65,18 @@ class Document(Base):
     content = Column(Text, nullable=False)
     metadata_json = Column(JSON, nullable=True)
     search_vector = Column(TSVECTOR)
+
+
+class ConversationDocument(Base):
+    __tablename__ = 'conversation_documents'
+    __table_args__ = (
+        UniqueConstraint('conversation_id', 'document_id', name='uq_conversation_document'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    conversation_id = Column(Integer, ForeignKey('conversations.id', ondelete='CASCADE'), nullable=False, index=True)
+    document_id = Column(Integer, ForeignKey('documents.id', ondelete='CASCADE'), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class KnowledgeGraph(Base):

@@ -46,11 +46,30 @@ def add_documents_to_vector_store(documents, workspace_id: int = None):
     db = get_vector_store(workspace_id)
     db.add_documents(documents)
 
-def search_vector_store(query: str, workspace_id: int = None, k: int = 5):
+def search_vector_store(
+    query: str,
+    workspace_id: int = None,
+    k: int = 5,
+    conversation_id: int = None,
+    allowed_sources: list[str] | None = None,
+):
     """
-    Performs semantic search queries against ChromaDB.
+    Performs semantic search queries against ChromaDB, optionally scoped to allowed sources or a conversation.
     """
+    search_filter = None
+    if allowed_sources is not None:
+        if len(allowed_sources) == 0:
+            return []
+        if len(allowed_sources) == 1:
+            search_filter = {"source": allowed_sources[0]}
+        else:
+            search_filter = {"source": {"$in": allowed_sources}}
+    elif conversation_id is not None:
+        search_filter = {"conversation_id": conversation_id}
+
     db = get_vector_store(workspace_id)
+    if search_filter is not None:
+        return db.similarity_search(query, k=k, filter=search_filter)
     return db.similarity_search(query, k=k)
 
 def delete_vector_store_documents(filename: str, workspace_id: int = None, conversation_id: int = None):
