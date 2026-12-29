@@ -211,8 +211,11 @@ async def extract_web_article(url: str, workspace_id: int | None = None) -> tupl
     # Process block tags
     seen_texts = set()
     for el in main_container.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "pre", "blockquote", "table"]):
-        # Skip elements nested inside a table so cell contents are not duplicated after the Markdown table.
-        if el.find_parent("table") is not None:
+        # Skip elements nested inside a table strictly within main_container so cell
+        # contents are not duplicated after the Markdown table, without skipping content
+        # wrapped by an outer layout table above main_container.
+        parent_table = el.find_parent("table")
+        if parent_table is not None and any(p is main_container for p in parent_table.parents):
             continue
 
         tag_name = el.name.lower()

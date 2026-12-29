@@ -88,6 +88,53 @@ async def test_web_extractor_converts_table_without_duplicating_cells(tmp_path, 
     assert content.count("Closing paragraph after the table.") == 1
 
 
+@pytest.mark.asyncio
+async def test_web_extractor_preserves_article_inside_layout_table(tmp_path, monkeypatch):
+    from backend.services.extractors import web_extractor
+
+    html = """
+    <html>
+      <head><title>Legacy Layout Page</title></head>
+      <body>
+        <table class="layout-shell">
+          <tr>
+            <td>
+              <article>
+                <p>Lead paragraph inside a layout table wrapper.</p>
+                <table>
+                  <thead>
+                    <tr><th>Metric</th><th>Value</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><p>Latency</p></td><td><p>42 ms</p></td></tr>
+                  </tbody>
+                </table>
+              </article>
+            </td>
+          </tr>
+        </table>
+      </body>
+    </html>
+    """
+
+    monkeypatch.setattr(
+        web_extractor,
+        "fetch_html_safely",
+        AsyncMock(return_value=("https://example.com/legacy", html)),
+    )
+    monkeypatch.setattr(web_extractor.settings, "UPLOAD_DIR", str(tmp_path))
+
+    _, out_path = await web_extractor.extract_web_article("https://example.com/legacy")
+    content = open(out_path, encoding="utf-8").read()
+
+    assert "Lead paragraph inside a layout table wrapper." in content
+    assert "| Metric | Value |" in content
+    assert "| --- | --- |" in content
+    assert "| Latency | 42 ms |" in content
+    assert content.count("Latency") == 1
+    assert content.count("42 ms") == 1
+
+
 # ---------------------------------------------------------------------------
 # 3. youtube_extractor offloads blocking work off the event-loop thread
 # ---------------------------------------------------------------------------
