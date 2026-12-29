@@ -146,12 +146,12 @@
 
         .prose table {
             width: 100%;
-            min-width: 720px; /* Guarantees columns never crush into vertical slivers */
+            min-width: 100%; /* Fit chat bubble width; scroll only when content truly exceeds it */
             border-collapse: separate;
             border-spacing: 0;
             margin: 0 !important;
-            font-size: 13px;
-            line-height: 1.6;
+            font-size: 12.5px;
+            line-height: 1.55;
             text-align: left;
         }
 
@@ -163,14 +163,15 @@
         }
 
         .prose th {
-            padding: 12px 18px;
-            font-size: 11px;
+            padding: 10px 12px;
+            font-size: 10.5px;
             font-weight: 700;
             text-transform: uppercase;
-            letter-spacing: 0.06em;
+            letter-spacing: 0.05em;
             color: #475569;
             border-bottom: 2px solid #e2e8f0;
-            white-space: nowrap;
+            white-space: normal;
+            overflow-wrap: break-word;
             background: transparent;
         }
         .dark .prose th {
@@ -179,12 +180,13 @@
         }
 
         .prose td {
-            padding: 14px 18px;
+            padding: 10px 12px;
             vertical-align: top;
             border-bottom: 1px solid #f1f5f9;
             color: #334155;
             background: transparent;
-            min-width: 150px;
+            min-width: 96px;
+            overflow-wrap: break-word;
         }
         .dark .prose td {
             border-bottom: 1px solid rgba(255, 255, 255, 0.04);

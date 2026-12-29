@@ -6,6 +6,7 @@ let currentConversationId = null;
 let chatSocket = null;
 let activeStreamMessageId = null;
 let activeStreamText = "";
+let activeStreamStepperSteps = [];
 let activeLoadingId = null;
 
 // ==========================================
@@ -165,8 +166,6 @@ function connectWebSocket() {
     chatSocket.onerror = (error) => {
         console.error("WebSocket error:", error);
     };
-
-    let activeStreamStepperSteps = [];
 
     chatSocket.onmessage = (event) => {
         try {
