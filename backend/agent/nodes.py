@@ -2,6 +2,7 @@ import os
 import re
 import json
 import asyncio
+import logging
 from typing import Literal, List, Dict, Any
 from urllib.parse import quote
 from tavily import TavilyClient
@@ -17,6 +18,8 @@ from backend.agent.tools import (
 from backend.services.llm import get_llm
 from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
+
+logger = logging.getLogger(__name__)
 
 async def safe_dispatch_step(step_id: str, title: str, detail: str, status: str):
     """Safely dispatches a custom research step event for real-time UI streaming."""
@@ -121,6 +124,14 @@ async def router_node(state: AgentState):
         dict: A dictionary containing the 'generation' key with the predicted tool category 
               (e.g., 'deep_research', 'summarize', 'compare', 'extract', 'insight', or 'qa').
     """
+    forced_mode = state.get("forced_mode")
+    if forced_mode in {"summarize", "compare", "extract", "insight", "qa", "deep_research"}:
+        print(f"Routing: {forced_mode} (forced_mode)")
+        res = {"generation": forced_mode}
+        if forced_mode == "deep_research":
+            res["is_deep_research"] = True
+        return res
+
     if state.get("is_deep_research", False):
         print("Routing: Deep Research (explicitly enabled via state)")
         return {"generation": "deep_research"}
@@ -230,12 +241,14 @@ async def retrieve_node(state: AgentState):
             entry = f"Source: {filename} (Image File, available at URL: {image_url})\nContent: {d.page_content}"
         elif media_type == "audio":
             t = d.metadata.get("timestamp", "00:00")
-            entry = f"Source: {filename} (Audio Segment at {t})\nContent: {d.page_content}"
+            media_url = _derive_storage_url(source_path, filename)
+            entry = f"Source: {filename} (Audio Segment at {t}, Media URL: {media_url})\nContent: {d.page_content}"
         elif media_type == "video":
             t = d.metadata.get("timestamp", "00:00")
+            media_url = _derive_storage_url(source_path, filename)
             frame_url = d.metadata.get("frame_url", "")
             frame_suffix = f" with Keyframe URL: {frame_url}" if frame_url else ""
-            entry = f"Source: {filename} (Video Segment at {t}{frame_suffix})\nContent: {d.page_content}"
+            entry = f"Source: {filename} (Video Segment at {t}, Media URL: {media_url}{frame_suffix})\nContent: {d.page_content}"
         else:
             page_num = d.metadata.get("page", "?")
             entry = f"Source: {filename} (Page {page_num})\nContent: {d.page_content}"
@@ -377,8 +390,11 @@ async def web_search_node(state: AgentState):
         
     print(f"Executing Web Search for: {question}")
     try:
-        client = TavilyClient(api_key=tavily_key)
-        response = client.search(query=question, max_results=5)
+        def _search():
+            client = TavilyClient(api_key=tavily_key)
+            return client.search(query=question, max_results=5)
+
+        response = await asyncio.to_thread(_search)
         results = response.get("results", [])
         
         web_docs = []
@@ -506,12 +522,14 @@ async def parallel_investigator_node(state: AgentState):
                     entry = f"Source: {fn} (Image File, URL: {image_url})\nContent: {content_text}"
                 elif media_type == "video":
                     t = d.metadata.get("timestamp", "00:00")
+                    media_url = _derive_storage_url(src, fn)
                     frame_url = d.metadata.get("frame_url", "")
                     suffix = f" with Frame Image URL: {frame_url}" if frame_url else ""
-                    entry = f"Source: {fn} (Video Segment at {t}{suffix})\nContent: {content_text}"
+                    entry = f"Source: {fn} (Video Segment at {t}, Media URL: {media_url}{suffix})\nContent: {content_text}"
                 elif media_type == "audio":
                     t = d.metadata.get("timestamp", "00:00")
-                    entry = f"Source: {fn} (Audio Segment at {t})\nContent: {content_text}"
+                    media_url = _derive_storage_url(src, fn)
+                    entry = f"Source: {fn} (Audio Segment at {t}, Media URL: {media_url})\nContent: {content_text}"
                 else:
                     p = d.metadata.get("page", "?")
                     entry = f"Source: {fn} (Page {p})\nContent: {content_text}"
@@ -718,7 +736,7 @@ async def deep_synthesizer_node(state: AgentState):
                     "active"
                 )
                 compact_context = budget_and_deduplicate_evidence(docs, max_chars=4000)
-                fallback_llm = get_llm(streaming=True, max_tokens=1500, model="openai/gpt-oss-20b")
+                fallback_llm = get_llm(streaming=False, max_tokens=1500, model="openai/gpt-oss-20b")
                 from langchain_core.output_parsers import StrOutputParser
                 from backend.agent.tools import deep_research_prompt
                 fallback_chain = deep_research_prompt | fallback_llm | StrOutputParser()
@@ -736,15 +754,15 @@ async def deep_synthesizer_node(state: AgentState):
                 )
                 return {"generation": result}
             except Exception as fb_err:
-                print(f"Fallback synthesis error: {fb_err}")
+                logger.exception("Fallback synthesis error")
                 e = fb_err
 
-        print(f"Error in deep_synthesizer_node: {e}")
-        err_msg = f"Error generating deep research report: {e}"
+        logger.exception("Error in deep_synthesizer_node", exc_info=e)
+        err_msg = "Error generating deep research report. Please try again."
         await safe_dispatch_step(
             "synthesize",
             "Synthesis Error",
-            str(e),
+            "Report synthesis failed. Please try again.",
             "completed"
         )
         return {"generation": err_msg}

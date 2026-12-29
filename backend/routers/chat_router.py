@@ -48,18 +48,12 @@ async def run_agent(message: str, force_mode: str = None, conversation_id: int =
             "workspace_id": workspace_id or 0
         }
         
-        # If a specific mode is forced, we engineer the prompt or state to ensure 
-        # the Router Node classifies it correctly.
-        if force_mode:
+        # Pass explicit mode via state so router_node honors it without mutating the user's message
+        if force_mode and force_mode != "chat":
+            initial_state["forced_mode"] = force_mode
             if force_mode == "deep_research":
                 initial_state["is_deep_research"] = True
                 initial_state["max_hops"] = 2
-            elif force_mode == "summarize": message = "Summarize this document: " + message
-            elif force_mode == "compare": message = "Compare these documents: " + message
-            elif force_mode == "extract": message = "Extract data from: " + message
-            elif force_mode == "insight": message = "Generate insights for: " + message
-            
-            initial_state["question"] = message
 
         # Make sure to run agent asynchronously
         result = await research_agent.ainvoke(initial_state)
@@ -191,16 +185,12 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                 "workspace_id": workspace_id
             }
 
-            # Handle force mode matching the REST endpoints logic
+            # Handle force mode via state matching REST endpoints without mutating the user's message
             if mode and mode != "chat":
+                initial_state["forced_mode"] = mode
                 if mode == "deep_research":
                     initial_state["is_deep_research"] = True
                     initial_state["max_hops"] = 2
-                elif mode == "summarize": message = "Summarize this document: " + message
-                elif mode == "compare": message = "Compare these documents: " + message
-                elif mode == "extract": message = "Extract data from: " + message
-                elif mode == "insight": message = "Generate insights for: " + message
-                initial_state["question"] = message
 
             # Inform frontend we have started generating
             await websocket.send_json({"type": "start"})
@@ -254,10 +244,13 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
 
                     elif event_type == "on_chain_end" and event.get("name") == "LangGraph":
                         output = event.get("data", {}).get("output", {})
-                        if isinstance(output, dict) and output.get("generation"):
+                        if isinstance(output, dict) and isinstance(output.get("generation"), str) and output["generation"]:
                             gen = output["generation"]
-                            if not full_response and isinstance(gen, str):
+                            if not full_response:
                                 full_response = gen
+                            elif gen != full_response:
+                                full_response = gen
+                                await websocket.send_json({"type": "replace", "text": full_response})
             except Exception:
                 logger.exception("Error executing agent stream for workspace %s", workspace_id)
                 await websocket.send_json({"type": "error", "message": "An internal error occurred while processing your request."})
