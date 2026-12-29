@@ -117,6 +117,26 @@ def delete_vector_store_conversation(conversation_id: int, workspace_id: int = N
     except Exception as e:
         print(f"Error deleting vector store conversation: {e}")
 
+
+def delete_vector_store_sources(sources: list[str], workspace_id: int = None):
+    """
+    Deletes vector store records matching exact metadata `source` strings without loading PyTorch.
+    """
+    unique_sources = list(dict.fromkeys(s for s in sources if isinstance(s, str) and s))
+    if not unique_sources:
+        return
+    try:
+        client = get_raw_chroma_client()
+        collection_name = f"workspace_{workspace_id}" if workspace_id is not None else "global_docs"
+        try:
+            collection = client.get_collection(collection_name)
+        except Exception:
+            return
+        for source in unique_sources:
+            collection.delete(where={"source": source})
+    except Exception as e:
+        print(f"Error deleting vector store sources: {e}")
+
 def delete_all_vector_store_documents(workspace_id: int = None):
     """
     Clears all documents from the vector store collection.

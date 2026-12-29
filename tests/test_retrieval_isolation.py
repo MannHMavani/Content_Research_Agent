@@ -512,14 +512,26 @@ async def test_delete_conversation_preserves_shared_doc_and_file(tmp_path, monke
 
     monkeypatch.setattr(settings, "STORAGE_DIR", str(storage_dir))
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
-    monkeypatch.setattr("backend.database.vector_db.delete_vector_store_conversation", MagicMock())
+    mock_delete_conv_vs = MagicMock()
+    mock_delete_sources_vs = MagicMock()
+    monkeypatch.setattr("backend.database.vector_db.delete_vector_store_conversation", mock_delete_conv_vs)
+    monkeypatch.setattr("backend.database.vector_db.delete_vector_store_sources", mock_delete_sources_vs)
+
+    slot_a_report = ws1_dir / "report.pdf"
+    slot_a_report.write_text("slot a report", encoding="utf-8")
+    slot_b_dir = upload_dir / "ws_1" / "slot_b"
+    slot_b_dir.mkdir(parents=True, exist_ok=True)
+    slot_b_report = slot_b_dir / "report.pdf"
+    slot_b_report.write_text("slot b report", encoding="utf-8")
 
     docs = [
         SimpleNamespace(id=1, metadata_json={"conversation_id": 10, "source": str(shared_file)}),
         SimpleNamespace(id=2, metadata_json={"conversation_id": 10, "source": str(exclusive_file)}),
+        SimpleNamespace(id=3, metadata_json={"conversation_id": 10, "source": str(slot_a_report)}),
+        SimpleNamespace(id=4, metadata_json={"conversation_id": 20, "source": str(slot_b_report)}),
     ]
-    # Doc 1 is linked to Conv 10 AND Conv 20; Doc 2 is only linked to Conv 10
-    link_rows = [(10, 1), (20, 1), (10, 2)]
+    # Doc 1 shared (Conv 10 & 20); Doc 2 & 3 only Conv 10; Doc 4 only Conv 20 (same basename as Doc 3)
+    link_rows = [(10, 1), (20, 1), (10, 2), (10, 3), (20, 4)]
     sql_log = []
 
     class _ConvDelSession(AsyncMock):
@@ -537,10 +549,104 @@ async def test_delete_conversation_preserves_shared_doc_and_file(tmp_path, monke
 
     assert shared_file.exists()
     assert not exclusive_file.exists()
+    assert slot_b_report.exists()
+    mock_delete_conv_vs.assert_not_called()
+    mock_delete_sources_vs.assert_called_once_with(
+        sorted([str(exclusive_file), str(slot_a_report)]),
+        workspace_id=1,
+    )
 
     unlink_sqls = [s for s in sql_log if s.startswith("DELETE FROM conversation_documents")]
     doc_del_sqls = [s for s in sql_log if s.startswith("DELETE FROM documents")]
     assert len(unlink_sqls) == 1
-    assert "1, 2" in unlink_sqls[0]
+    assert "1, 2, 3" in unlink_sqls[0]
     assert len(doc_del_sqls) == 1
-    assert "documents.id IN (2)" in doc_del_sqls[0]
+    assert "documents.id IN (2, 3)" in doc_del_sqls[0]
+
+
+def test_delete_vector_store_sources_uses_exact_where_filter(monkeypatch):
+    fake_collection = MagicMock()
+    fake_client = MagicMock()
+    fake_client.get_collection.return_value = fake_collection
+    monkeypatch.setattr(vector_db, "get_raw_chroma_client", lambda: fake_client)
+
+    vector_db.delete_vector_store_sources(
+        ["", None, "/uploads/ws_1/a/report.pdf", "/uploads/ws_1/a/report.pdf", "/uploads/ws_1/b/report.pdf"],
+        workspace_id=3,
+    )
+    fake_client.get_collection.assert_called_once_with("workspace_3")
+    assert fake_collection.delete.call_args_list == [
+        ((), {"where": {"source": "/uploads/ws_1/a/report.pdf"}}),
+        ((), {"where": {"source": "/uploads/ws_1/b/report.pdf"}}),
+    ]
+
+    fake_client.reset_mock()
+    vector_db.delete_vector_store_sources([], workspace_id=3)
+    fake_client.get_collection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_link_document_to_conversation_priority_matching_and_non_string_source(monkeypatch):
+    docs_rows = [
+        (201, {"source": "/uploads/ws_1/slot_a/report.pdf", "content_hash": "hash_a", "conversation_id": 1}),
+        (202, {"source": "/uploads/ws_1/slot_b/report.pdf", "content_hash": "hash_b", "conversation_id": 1}),
+        (203, {"source": None, "content_hash": "hash_null_src", "conversation_id": 1}),
+        (204, {"source": 12345, "content_hash": "hash_int_src", "conversation_id": 1}),
+    ]
+    inserted_sqls = []
+
+    class _PrioritySession(AsyncMock):
+        async def execute(self, stmt):
+            sql = _compile_pg(stmt)
+            if sql.startswith("SELECT documents.id, documents.metadata_json"):
+                return _make_result(rows=docs_rows)
+            if sql.startswith("SELECT conversation_documents.document_id"):
+                return _make_result(scalars=[])
+            if sql.startswith("INSERT INTO conversation_documents"):
+                inserted_sqls.append(sql)
+                return _make_result()
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    monkeypatch.setattr(database, "AsyncSessionLocal", _session_factory_from(_PrioritySession()))
+
+    # Both hash_a and filename="report.pdf" provided: must link ONLY doc 201 (not doc 202)
+    res_hash = await database.link_document_to_conversation(
+        workspace_id=1,
+        content_hash="hash_a",
+        filename="report.pdf",
+        target_conversation_id=2,
+    )
+    assert res_hash == {
+        "linked": True,
+        "filename": "report.pdf",
+        "chunks_count": 1,
+        "newly_linked": 1,
+    }
+    assert "(2, 201)" in inserted_sqls[-1]
+    assert "(2, 202)" not in inserted_sqls[-1]
+
+    # Non-string metadata["source"] (None / int) must not crash basename check
+    res_null = await database.link_document_to_conversation(
+        workspace_id=1,
+        content_hash="hash_null_src",
+        filename="fallback.pdf",
+        target_conversation_id=2,
+    )
+    assert res_null == {
+        "linked": True,
+        "filename": "fallback.pdf",
+        "chunks_count": 1,
+        "newly_linked": 1,
+    }
+
+    res_int = await database.link_document_to_conversation(
+        workspace_id=1,
+        filename="report.pdf",
+        target_conversation_id=2,
+    )
+    assert res_int == {
+        "linked": True,
+        "filename": "report.pdf",
+        "chunks_count": 2,
+        "newly_linked": 2,
+    }

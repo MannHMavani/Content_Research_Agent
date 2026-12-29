@@ -88,6 +88,7 @@ async def verify_conversation_owner(conversation_id: int, workspace_id: int) -> 
 
 async def delete_conversation(conversation_id: int, workspace_id: int):
     files_to_delete: list[str] = []
+    orphaned_sources: list[str] = []
     async with AsyncSessionLocal() as session:
         # 1. Query all documents in this workspace and their conversation links
         stmt = select(Document).where(Document.workspace_id == workspace_id)
@@ -108,6 +109,7 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
         doc_ids_to_unlink = []
         doc_ids_to_delete = []
         files_to_check = set()
+        sources_to_check = set()
 
         for doc in docs:
             meta = doc.metadata_json or {}
@@ -122,18 +124,25 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
                 continue
 
             doc_ids_to_delete.append(doc.id)
+            src = meta.get("source")
+            if isinstance(src, str) and src:
+                sources_to_check.add(src)
             for key in ("source", "frame_path"):
                 val = meta.get(key, "")
                 if isinstance(val, str) and val:
                     files_to_check.add(val)
 
-        # 2. Check if files are used by other conversations in this workspace
-        if files_to_check:
+        # 2. Check if files and Chroma sources are used by other conversations in this workspace
+        if files_to_check or sources_to_check:
             doc_ids_to_delete_set = set(doc_ids_to_delete)
             other_docs = [d for d in docs if d.id not in doc_ids_to_delete_set]
             other_sources = set()
+            other_exact_sources = set()
             for od in other_docs:
                 m = od.metadata_json or {}
+                src = m.get("source")
+                if isinstance(src, str) and src:
+                    other_exact_sources.add(src)
                 for key in ("source", "frame_path"):
                     s = m.get(key, "")
                     if isinstance(s, str) and s:
@@ -144,6 +153,8 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
                 file_name = os.path.basename(file_target)
                 if file_target not in other_sources and file_name not in other_sources:
                     files_to_delete.append(file_target)
+
+            orphaned_sources = sorted(s for s in sources_to_check if s not in other_exact_sources)
 
         # 3. Unlink join rows and delete orphaned Document records & their linked Knowledge Graph triplets
         if doc_ids_to_unlink:
@@ -179,12 +190,13 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
         except OSError:
             logger.exception("Failed to remove physical file for conversation %s", conversation_id)
 
-    # 6. Clean up Chroma vector store for this conversation
-    try:
-        from backend.database.vector_db import delete_vector_store_conversation
-        delete_vector_store_conversation(conversation_id, workspace_id=workspace_id)
-    except Exception:
-        logger.exception("Failed to delete vector store records for conversation %s", conversation_id)
+    # 6. Clean up Chroma vector store entries only for orphaned document sources
+    if orphaned_sources:
+        try:
+            from backend.database.vector_db import delete_vector_store_sources
+            delete_vector_store_sources(orphaned_sources, workspace_id=workspace_id)
+        except Exception:
+            logger.exception("Failed to delete vector store records for conversation %s", conversation_id)
 
 
 async def rename_conversation(conversation_id: int, new_title: str, workspace_id: int):
@@ -285,28 +297,41 @@ async def link_document_to_conversation(
         res = await session.execute(
             select(Document.id, Document.metadata_json).where(Document.workspace_id == workspace_id)
         )
-        matching_doc_ids: list[int] = []
-        matching_source: str | None = None
+        rows = [
+            (doc_id, metadata)
+            for doc_id, metadata in res.all()
+            if isinstance(metadata, dict)
+        ]
 
-        for doc_id, metadata in res.all():
-            if not metadata or not isinstance(metadata, dict):
-                continue
+        def _safe_basename(meta: dict) -> str:
+            source = meta.get("source")
+            return os.path.basename(source) if isinstance(source, str) else ""
 
-            matched = False
-            if content_hash and metadata.get("content_hash") == content_hash:
-                matched = True
-            elif canonical_url and metadata.get("canonical_url") == canonical_url:
-                matched = True
-            elif filename and os.path.basename(metadata.get("source", "")) == filename:
-                matched = True
+        matched_rows: list[tuple[int, dict]] = []
+        if content_hash:
+            matched_rows = [
+                (doc_id, meta) for doc_id, meta in rows
+                if meta.get("content_hash") == content_hash
+            ]
+        if not matched_rows and canonical_url:
+            matched_rows = [
+                (doc_id, meta) for doc_id, meta in rows
+                if meta.get("canonical_url") == canonical_url
+            ]
+        if not matched_rows and filename:
+            matched_rows = [
+                (doc_id, meta) for doc_id, meta in rows
+                if _safe_basename(meta) == filename
+            ]
 
-            if matched:
-                matching_doc_ids.append(doc_id)
-                if not matching_source:
-                    matching_source = os.path.basename(metadata.get("source", "")) or filename
-
-        if not matching_doc_ids:
+        if not matched_rows:
             return None
+
+        matching_doc_ids = [doc_id for doc_id, _ in matched_rows]
+        matching_source = (
+            next((b for _, meta in matched_rows if (b := _safe_basename(meta))), None)
+            or filename
+        )
 
         existing_res = await session.execute(
             select(ConversationDocument.document_id).where(
