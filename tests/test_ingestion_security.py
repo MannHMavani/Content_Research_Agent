@@ -356,12 +356,29 @@ async def test_extractors_allocate_workspace_scoped_paths(isolated_storage, monk
     from backend.services.extractors import web_extractor, youtube_extractor, github_extractor
 
     # Web extractor
-    monkeypatch.setattr(web_extractor, "validate_public_url", lambda url: url)
-    web_resp = MagicMock(status_code=200, text="<html><title>Test Article</title><body><article><p>" + ("content " * 40) + "</p></article></body></html>")
+    monkeypatch.setattr(web_extractor, "validate_public_url_async", AsyncMock(side_effect=lambda url: url))
+    html_bytes = (
+        "<html><title>Test Article</title><body><article><p>"
+        + ("content " * 40)
+        + "</p></article></body></html>"
+    ).encode("utf-8")
+
+    async def _aiter_html():
+        yield html_bytes
+
+    web_resp = MagicMock(
+        status_code=200,
+        headers={"content-type": "text/html; charset=utf-8"},
+        encoding="utf-8",
+    )
+    web_resp.aiter_bytes = _aiter_html
+    stream_ctx = AsyncMock()
+    stream_ctx.__aenter__.return_value = web_resp
+    stream_ctx.__aexit__.return_value = False
     fake_client = AsyncMock()
     fake_client.__aenter__.return_value = fake_client
     fake_client.__aexit__.return_value = False
-    fake_client.get.return_value = web_resp
+    fake_client.stream = MagicMock(return_value=stream_ctx)
     with patch.object(web_extractor.httpx, "AsyncClient", return_value=fake_client):
         web_name, web_path = await web_extractor.extract_web_article("https://example.com/post", workspace_id=3)
     real_ws3 = os.path.realpath(isolated_storage["upload_dir"] / "ws_3")
