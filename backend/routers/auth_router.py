@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from backend.config.settings import settings
@@ -6,6 +7,8 @@ import jwt
 import secrets
 from datetime import datetime, timedelta, timezone
 from backend.database.database import get_or_create_user, get_user_workspace
+
+logger = logging.getLogger(__name__)
 
 # Initialize WorkOS client using the v9+ SDK
 workos_client = WorkOSClient(
@@ -140,8 +143,11 @@ async def callback(request: Request, code: str, state: str | None = None):
             secure=settings.COOKIE_SECURE,
         )
         return response
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Authentication failed: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Authentication callback failed")
+        raise HTTPException(status_code=400, detail="Authentication failed.")
 
 @router.get("/me")
 async def get_me(request: Request):

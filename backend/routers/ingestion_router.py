@@ -626,5 +626,6 @@ async def get_files(conversation_id: int = Path(...), current_user: dict = Depen
             message="Files fetched successfully",
             data={"files": files}
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Failed to fetch files for workspace %s", workspace_id)
+        raise HTTPException(status_code=500, detail="Failed to fetch workspace files.")

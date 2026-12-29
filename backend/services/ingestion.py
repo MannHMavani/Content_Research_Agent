@@ -434,14 +434,15 @@ async def process_document_background(task_id: int, file_path: str, workspace_id
             chunks_processed=num_chunks
         )
         print(f"Background task {task_id} completed successfully with {num_chunks} chunks.")
-    except Exception as e:
-        print(f"Background task {task_id} failed: {e}")
-        await update_document_task_status(task_id, status="FAILED", error_message=str(e))
+    except Exception:
+        logger.exception("Background task %s failed", task_id)
+        safe_error = "Document processing failed."
+        await update_document_task_status(task_id, status="FAILED", error_message=safe_error)
         await progress_manager.publish(
-            task_id, 
-            stage="FAILED", 
-            progress=100, 
-            message=f"Ingestion failed: {str(e)}", 
+            task_id,
+            stage="FAILED",
+            progress=100,
+            message=safe_error,
             status="FAILED",
-            error_message=str(e)
+            error_message=safe_error,
         )
