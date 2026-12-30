@@ -62,18 +62,22 @@ def normalize_canonical_url(url: str) -> str:
 
     path = parsed.path or "/"
 
-    # 1. YouTube Canonicalization
-    if "youtu.be" in netloc:
-        video_id = path.lstrip("/")
+    # 1. YouTube Canonicalization (exact host match only)
+    hostname = (parsed.hostname or "").lower()
+    if hostname == "youtu.be" or hostname.endswith(".youtu.be"):
+        video_id = path.strip("/").split("/")[0] if path.strip("/") else ""
         netloc = "www.youtube.com"
         path = "/watch"
-        query_dict = {"v": [video_id]}
-    elif "youtube.com" in netloc:
-        if path.startswith("/shorts/"):
-            video_id = path.replace("/shorts/", "").split("/")[0]
+        query_dict = {"v": [video_id]} if video_id else {}
+    elif hostname == "youtube.com" or hostname.endswith(".youtube.com"):
+        if path.startswith(("/shorts/", "/embed/", "/live/", "/v/")):
+            parts = [p for p in path.split("/") if p]
+            video_id = parts[1] if len(parts) >= 2 else ""
+            netloc = "www.youtube.com"
             path = "/watch"
-            query_dict = {"v": [video_id]}
+            query_dict = {"v": [video_id]} if video_id else {}
         else:
+            netloc = "www.youtube.com"
             query_dict = urllib.parse.parse_qs(parsed.query)
             # Only keep video id 'v' and playlist 'list' if present
             filtered = {}
@@ -82,10 +86,16 @@ def normalize_canonical_url(url: str) -> str:
             if "list" in query_dict:
                 filtered["list"] = query_dict["list"]
             query_dict = filtered
-    # 2. GitHub Canonicalization
-    elif "github.com" in netloc:
-        path = path.rstrip("/")
-        path = re.sub(r'\.git$', '', path)
+    # 2. GitHub Canonicalization (exact host match only)
+    elif hostname == "github.com" or hostname == "www.github.com":
+        netloc = "github.com"
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 2:
+            owner = parts[0]
+            repo = parts[1].removesuffix(".git")
+            path = f"/{owner}/{repo}"
+        else:
+            path = path.rstrip("/").removesuffix(".git") or "/"
         query_dict = {}
     # 3. Standard Web URLs
     else:

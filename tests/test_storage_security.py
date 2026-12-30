@@ -361,10 +361,14 @@ def test_video_processor_emits_workspace_scoped_frame_url(isolated_storage, monk
     monkeypatch.setattr(video_processor, "process_audio_file", lambda _p: [])
     monkeypatch.setattr(video_processor, "caption_image_with_vision", lambda _p: "A slide")
 
+    import re
     chunks = video_processor.process_video_file(str(video_file), workspace_id=7)
     assert len(chunks) == 1
     meta = chunks[0]["metadata"]
-    assert meta["frame_url"] == "/storage/extracted_frames/ws_7/demo%20clip_frame_001.jpg"
+    assert re.fullmatch(
+        r"/storage/extracted_frames/ws_7/[0-9a-f]{8}/demo%20clip_frame_001\.jpg",
+        meta["frame_url"],
+    ), meta["frame_url"]
     assert f"{os.sep}extracted_frames{os.sep}ws_7{os.sep}" in meta["frame_path"]
     assert os.path.exists(meta["frame_path"])
 

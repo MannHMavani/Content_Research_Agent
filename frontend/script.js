@@ -8,6 +8,13 @@ let activeStreamMessageId = null;
 let activeStreamText = "";
 let activeStreamStepperSteps = [];
 let activeLoadingId = null;
+let activeStreamConversationId = null;
+let isStreamInFlight = false;
+
+// Async race-condition sequence tokens
+let _switchConvSeq = 0;
+let _fetchFilesSeq = 0;
+let _loadConvsSeq = 0;
 
 // ==========================================
 // 0. XSS SANITIZATION HELPERS
@@ -130,6 +137,16 @@ function connectWebSocket() {
 
     chatSocket.onclose = async (event) => {
         console.log("WebSocket connection closed, code =", event.code, "reason =", event.reason);
+        // Never leave send button locked or spinner stuck if the socket drops mid-turn
+        if (activeLoadingId) {
+            removeLoading(activeLoadingId);
+            activeLoadingId = null;
+        }
+        isStreamInFlight = false;
+        activeStreamConversationId = null;
+        activeStreamMessageId = null;
+        activeStreamText = "";
+        activeStreamStepperSteps = [];
 
         // Immediate exit if closed due to explicit policy violation
         if (event.code === 1008 || event.code === 4001) {
@@ -170,48 +187,70 @@ function connectWebSocket() {
     chatSocket.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
+            const belongsToActiveConv =
+                activeStreamConversationId === null || activeStreamConversationId === currentConversationId;
+
             if (data.type === "start") {
                 if (activeLoadingId) {
                     removeLoading(activeLoadingId);
                     activeLoadingId = null;
                 }
-                activeStreamMessageId = "stream-" + Date.now();
                 activeStreamText = "";
                 activeStreamStepperSteps = [];
-                appendBotStreamMessage(activeStreamMessageId);
+                if (belongsToActiveConv) {
+                    activeStreamMessageId = "stream-" + Date.now();
+                    appendBotStreamMessage(activeStreamMessageId);
+                } else {
+                    activeStreamMessageId = null;
+                }
             } else if (data.type === "research_step") {
-                handleResearchStep(data);
+                if (belongsToActiveConv && activeStreamMessageId) {
+                    handleResearchStep(data);
+                }
             } else if (data.type === "title_updated") {
                 if (data.conversation_id && data.title) {
                     updateConversationTitleInUI(data.conversation_id, data.title);
                 }
             } else if (data.type === "chunk") {
-                activeStreamText += data.text;
-                updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
-            } else if (data.type === "replace") {
-                if (activeStreamMessageId) {
-                    activeStreamText = data.text || "";
+                activeStreamText += data.text || "";
+                if (belongsToActiveConv && activeStreamMessageId) {
                     updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
                 }
+            } else if (data.type === "replace") {
+                if (activeStreamMessageId && belongsToActiveConv) {
+                    activeStreamText = data.text || "";
+                    updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
+                } else {
+                    activeStreamText = data.text || "";
+                }
             } else if (data.type === "end") {
-                finalizeResearchStepper(activeStreamMessageId);
-                updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
+                if (belongsToActiveConv && activeStreamMessageId) {
+                    finalizeResearchStepper(activeStreamMessageId);
+                    updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
+                }
                 activeStreamMessageId = null;
                 activeStreamText = "";
                 activeStreamStepperSteps = [];
+                activeStreamConversationId = null;
+                isStreamInFlight = false;
             } else if (data.type === "error") {
                 if (activeLoadingId) {
                     removeLoading(activeLoadingId);
                     activeLoadingId = null;
                 }
-                if (activeStreamMessageId) {
-                    updateBotStreamMessage(activeStreamMessageId, "**Error:** " + data.message, true);
-                    activeStreamMessageId = null;
-                    activeStreamStepperSteps = [];
-                } else {
-                    appendMessage("bot", "**Error:** " + data.message);
+                if (belongsToActiveConv) {
+                    if (activeStreamMessageId) {
+                        updateBotStreamMessage(activeStreamMessageId, "**Error:** " + data.message, true);
+                    } else {
+                        appendMessage("bot", "**Error:** " + data.message);
+                    }
+                    showToast(data.message || "Execution error", "error");
                 }
-                showToast(data.message || "Execution error", "error");
+                activeStreamMessageId = null;
+                activeStreamText = "";
+                activeStreamStepperSteps = [];
+                activeStreamConversationId = null;
+                isStreamInFlight = false;
             }
         } catch (e) {
             console.error("Error processing websocket message:", e);
@@ -341,15 +380,21 @@ async function renameConversation(id, currentTitle) {
 
     if (newTitle && newTitle.trim() !== currentTitle) {
         try {
-            await fetch(`${API_URL}/tools/conversations/${id}`, {
+            const response = await fetch(`${API_URL}/tools/conversations/${id}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ title: newTitle.trim() })
             });
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                showToast(errData.message || "Failed to rename chat", "error");
+                return;
+            }
             showToast("Chat renamed", "success");
             await loadConversationsWithoutSwitching();
         } catch (e) {
             console.error(e);
+            showToast("Failed to rename chat", "error");
         }
     }
 }
@@ -375,7 +420,12 @@ async function deleteConversation(id) {
 
     if (result.isConfirmed) {
         try {
-            await fetch(`${API_URL}/tools/conversations/${id}`, { method: "DELETE" });
+            const response = await fetch(`${API_URL}/tools/conversations/${id}`, { method: "DELETE" });
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                showToast(errData.message || "Failed to delete chat", "error");
+                return;
+            }
             showToast("Chat deleted", "info");
 
             if (currentConversationId === id) {
@@ -386,6 +436,7 @@ async function deleteConversation(id) {
             }
         } catch (e) {
             console.error(e);
+            showToast("Failed to delete chat", "error");
         }
     }
 }
@@ -422,10 +473,13 @@ async function createNewConversation() {
             body: JSON.stringify({ title: title.trim() })
         });
         const data = await response.json();
-        if (data.status === 200) {
-            await loadConversations();
-            switchConversation(data.data.id);
+        if (response.ok && data.status === 200) {
+            currentConversationId = data.data.id;
+            await loadConversationsWithoutSwitching();
+            await switchConversation(data.data.id);
             showToast(`Created session: "${title.trim()}"`, "success");
+        } else {
+            showToast(data.message || "Failed to create conversation", "error");
         }
     } catch (e) {
         console.error(e);
@@ -434,7 +488,12 @@ async function createNewConversation() {
 }
 
 async function switchConversation(id) {
+    const reqSeq = ++_switchConvSeq;
     currentConversationId = id;
+    // Clear any in-flight DOM target from another conversation so chunks never bleed across chats
+    if (activeStreamConversationId !== null && activeStreamConversationId !== id) {
+        activeStreamMessageId = null;
+    }
     const history = document.getElementById("chat-history");
     history.innerHTML = "";
 
@@ -446,10 +505,12 @@ async function switchConversation(id) {
     if (panel) panel.classList.remove("hidden");
 
     await loadConversationsWithoutSwitching();
+    if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
 
     try {
         const response = await fetch(`${API_URL}/tools/conversations/${id}`);
         const data = await response.json();
+        if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
         if (data.status === 200 && data.data) {
             data.data.forEach(msg => {
                 appendMessage(msg.role, msg.content, false);
@@ -459,8 +520,10 @@ async function switchConversation(id) {
         console.error(e);
     }
 
+    if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
     // Fetch and populate active files for this conversation
     await fetchActiveFiles(id);
+    if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
     if (typeof updateKnowledgeGraphBadge === 'function') {
         updateKnowledgeGraphBadge(id);
     }
@@ -468,6 +531,7 @@ async function switchConversation(id) {
 
 async function fetchActiveFiles(conversationId) {
     if (!conversationId) return;
+    const reqSeq = ++_fetchFilesSeq;
 
     const list = document.getElementById("file-list");
     const title = document.getElementById("file-list-title");
@@ -479,6 +543,7 @@ async function fetchActiveFiles(conversationId) {
     try {
         const response = await fetch(`${API_URL}/ingestion/files/${conversationId}`);
         const data = await response.json();
+        if (reqSeq !== _fetchFilesSeq || currentConversationId !== conversationId) return;
         if (data.status === 200 && data.data && data.data.files.length > 0) {
             title.classList.remove("hidden");
             data.data.files.forEach(filename => {
@@ -572,9 +637,11 @@ function updateInputsState(hasChat) {
 }
 
 async function loadConversationsWithoutSwitching() {
+    const reqSeq = ++_loadConvsSeq;
     try {
         const response = await fetch(`${API_URL}/tools/conversations`);
         const data = await response.json();
+        if (reqSeq !== _loadConvsSeq) return;
         const list = document.getElementById("conversation-list");
         if (!list) return;
         list.innerHTML = "";
@@ -834,7 +901,7 @@ async function handleFileUpload(files) {
                     if (convData.status === 200 && convData.data) {
                         currentConversationId = convData.data.id;
                         await loadConversationsWithoutSwitching();
-                        switchConversation(currentConversationId);
+                        await switchConversation(currentConversationId);
                     }
                 } catch (err) {
                     console.error("Failed to auto-create conversation for upload:", err);
@@ -1153,7 +1220,8 @@ function trackIngestionProgress(taskId, filename) {
             }
         });
 
-        sseSource.addEventListener("complete", (e) => {
+        const handleSseComplete = (e) => {
+            if (isCompleted) return;
             isCompleted = true;
             clearInterval(timerInterval);
             if (sseSource) sseSource.close();
@@ -1206,9 +1274,11 @@ function trackIngestionProgress(taskId, filename) {
                     }, 400);
                 }, 1200);
             }
-        });
+        };
+        sseSource.addEventListener("complete", handleSseComplete);
+        sseSource.addEventListener("completed", handleSseComplete);
 
-        sseSource.addEventListener("error", (e) => {
+        const handleSseError = (e) => {
             if (isCompleted) return;
             console.warn("SSE connection error for task", taskId, e);
             clearInterval(timerInterval);
@@ -1216,7 +1286,9 @@ function trackIngestionProgress(taskId, filename) {
 
             // Seamless fallback to polling
             pollTaskStatus(taskId, filename, startTime);
-        });
+        };
+        sseSource.addEventListener("error", handleSseError);
+        sseSource.addEventListener("failed", handleSseError);
 
     } catch (err) {
         console.warn("Could not initiate EventSource, falling back to polling:", err);
@@ -1371,7 +1443,7 @@ async function handlePaste() {
             if (convData.status === 200 && convData.data) {
                 currentConversationId = convData.data.id;
                 await loadConversationsWithoutSwitching();
-                switchConversation(currentConversationId);
+                await switchConversation(currentConversationId);
             }
         } catch (err) {
             console.error("Failed to auto-create conversation for paste:", err);
@@ -1429,7 +1501,7 @@ async function ensureConversationForIngest(defaultTitle = "New Research Chat") {
             if (convData.status === 200 && convData.data) {
                 currentConversationId = convData.data.id;
                 await loadConversationsWithoutSwitching();
-                switchConversation(currentConversationId);
+                await switchConversation(currentConversationId);
             }
         } catch (err) {
             console.error("Failed to auto-create conversation for ingest:", err);
@@ -1782,6 +1854,11 @@ async function sendMessage() {
     const message = inputField.value.trim();
     if (!message) return;
 
+    if (isStreamInFlight) {
+        showToast("Please wait for the current response to finish.", "info");
+        return;
+    }
+
     if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN) {
         showToast("Connecting to server... Please wait a moment and try again.", "warning");
         connectWebSocket();
@@ -1793,6 +1870,8 @@ async function sendMessage() {
 
     appendMessage("user", message);
     inputField.value = "";
+    activeStreamConversationId = currentConversationId;
+    isStreamInFlight = true;
     activeLoadingId = appendLoading();
 
     try {
@@ -1807,6 +1886,8 @@ async function sendMessage() {
             removeLoading(activeLoadingId);
             activeLoadingId = null;
         }
+        activeStreamConversationId = null;
+        isStreamInFlight = false;
         appendMessage("bot", "**Error:** Could not connect to the agent.");
         showToast("Failed to send message", "error");
     }
@@ -2148,11 +2229,11 @@ function renderStreamContent(div, text, isDone) {
     } else {
         if (processedText) {
             let parsedHtml = renderMarkdownWithTables(processedText);
-            // Append inline cursor safely before closing tag
-            if (parsedHtml.includes("</p>")) {
-                parsedHtml = parsedHtml.replace(/<\/p>$/, '<span class="stream-cursor"></span></p>');
-            } else if (parsedHtml.includes("</li>")) {
-                parsedHtml = parsedHtml.replace(/<\/li>$/, '<span class="stream-cursor"></span></li>');
+            // Append inline cursor safely before closing tag (handle trailing whitespace/newlines from DOMPurify)
+            if (/<\/p>\s*$/.test(parsedHtml)) {
+                parsedHtml = parsedHtml.replace(/<\/p>\s*$/, '<span class="stream-cursor"></span></p>');
+            } else if (/<\/li>\s*$/.test(parsedHtml)) {
+                parsedHtml = parsedHtml.replace(/<\/li>\s*$/, '<span class="stream-cursor"></span></li>');
             } else {
                 parsedHtml += '<span class="stream-cursor"></span>';
             }
@@ -2190,10 +2271,10 @@ function prepareMarkdownText(text) {
         cleaned = cleaned.replace(/<\/?think>/gi, "").trim();
     }
     
-    // Strip redundant outer ```markdown ... ``` or ```md ... ``` wrappers if the LLM wrapped the entire answer in a code block
-    const outerCodeBlockRegex = /^```(?:markdown|md)?\s*([\s\S]*?)\s*```$/i;
+    // Strip redundant outer ```markdown ... ``` wrapper only if there are no inner fence boundaries
+    const outerCodeBlockRegex = /^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/i;
     const match = cleaned.match(outerCodeBlockRegex);
-    if (match) {
+    if (match && !match[1].includes("```")) {
         cleaned = match[1].trim();
     }
     
@@ -2993,6 +3074,13 @@ function renderVisNetwork(container, rawNodes, rawEdges) {
 
     if (kgNetwork) {
         kgNetwork.destroy();
+    }
+
+    // Re-enable physics for fresh graph layouts so nodes stabilize cleanly instead of stacking
+    kgPhysicsEnabled = true;
+    options.physics.enabled = true;
+    if (typeof updatePhysicsButtonUI === 'function') {
+        updatePhysicsButtonUI();
     }
 
     kgNetwork = new vis.Network(container, visData, options);

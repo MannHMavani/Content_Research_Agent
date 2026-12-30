@@ -117,12 +117,13 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
     import uuid
     
     doc_chunks = []
+    doc = None
+    extracted_image_tasks = []
     try:
         doc = fitz.open(file_path)
         filename = os.path.basename(file_path)
         temp_dir = tempfile.gettempdir()
         
-        extracted_image_tasks = []
         seen_xrefs = set()
         image_count = 0
         
@@ -196,14 +197,33 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
                 doc_chunks = [doc for doc in results if doc is not None]
                 
     except Exception as e:
-        print(f"Failed to extract images from PDF {file_path}: {e}")
+        logger.warning("Failed to extract images from PDF %s: %s", file_path, e)
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+        # Clean up any temp image files not already removed by worker threads
+        for _, _, img_path in extracted_image_tasks:
+            if os.path.exists(img_path):
+                try:
+                    os.remove(img_path)
+                except OSError:
+                    pass
         
     return doc_chunks
 
 from backend.services.progress_manager import progress_manager
 from backend.services.deduplication import compute_file_sha256
 
-async def process_document(file_path: str, workspace_id: int, conversation_id: int = None, task_id: int = None) -> int:
+async def process_document(
+    file_path: str,
+    workspace_id: int,
+    conversation_id: int = None,
+    task_id: int = None,
+    extra_metadata: dict | None = None,
+) -> int:
     ext = os.path.splitext(file_path)[1].lower()
     filename = os.path.basename(file_path)
     file_hash = await asyncio.to_thread(compute_file_sha256, file_path) if os.path.exists(file_path) else None
@@ -277,12 +297,16 @@ async def process_document(file_path: str, workspace_id: int, conversation_id: i
             chunk_count=len(splits)
         )
 
-    # Inject conversation_id and content_hash into all splits
+    # Inject conversation_id, content_hash, and optional channel metadata (canonical_url, url_hash, text_hash) into all splits
     for split in splits:
         if conversation_id is not None:
             split.metadata["conversation_id"] = conversation_id
         if file_hash:
             split.metadata["content_hash"] = file_hash
+        if extra_metadata:
+            for k, v in extra_metadata.items():
+                if v is not None:
+                    split.metadata[k] = v
 
     # 3. Store in Postgres
     if task_id:
@@ -362,14 +386,42 @@ def _safe_remove_workspace_dir(ws_dir: str, parent_dir: str) -> None:
     shutil.rmtree(resolved)
 
 
-async def reset_database(workspace_id: int):
-    logger.info("Resetting workspace %s data", workspace_id)
+async def reset_database(workspace_id: int, conversation_id: int | None = None):
+    logger.info("Resetting workspace %s data (conversation_id=%s)", workspace_id, conversation_id)
     from backend.database.database import (
         _resolve_workspace_deletable_path,
         delete_all_documents,
+        delete_conversation_documents_only,
         get_document_paths_for_workspace,
         is_storage_path_referenced_by_other_workspace,
     )
+
+    if conversation_id is not None:
+        orphaned_sources, orphaned_file_targets = await delete_conversation_documents_only(
+            conversation_id=conversation_id,
+            workspace_id=workspace_id,
+        )
+        if orphaned_sources:
+            from backend.database.vector_db import delete_vector_store_sources
+            await asyncio.to_thread(delete_vector_store_sources, orphaned_sources, workspace_id=workspace_id)
+        for raw_path in orphaned_file_targets:
+            resolved_info = _resolve_workspace_deletable_path(raw_path, workspace_id)
+            if resolved_info is None:
+                continue
+            resolved_path, is_scoped = resolved_info
+            if not is_scoped and await is_storage_path_referenced_by_other_workspace(
+                raw_path,
+                exclude_workspace_id=workspace_id,
+            ):
+                continue
+            try:
+                os.remove(resolved_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.exception("Failed to remove unreferenced file during conversation reset")
+        logger.info("Conversation %s reset complete for workspace %s", conversation_id, workspace_id)
+        return
 
     ws_upload_dir = get_workspace_upload_dir(workspace_id)
     ws_frames_dir = get_workspace_frames_dir(workspace_id)
@@ -378,22 +430,19 @@ async def reset_database(workspace_id: int):
     # Collect workspace paths before deleting DB rows so legacy flat files can be checked.
     workspace_paths = await get_document_paths_for_workspace(workspace_id)
 
-    # Physical cleanup scoped strictly to the target workspace directories.
-    _safe_remove_workspace_dir(ws_upload_dir, settings.UPLOAD_DIR)
-    _safe_remove_workspace_dir(ws_frames_dir, frames_root)
+    # Physical cleanup scoped strictly to the target workspace directories (off event loop).
+    await asyncio.to_thread(_safe_remove_workspace_dir, ws_upload_dir, settings.UPLOAD_DIR)
+    await asyncio.to_thread(_safe_remove_workspace_dir, ws_frames_dir, frames_root)
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
 
-    # Database cleanup
+    # Database cleanup (includes DocumentTask rows)
     await delete_all_documents(workspace_id)
-    logger.info("Cleared documents table for workspace %s", workspace_id)
+    logger.info("Cleared documents and tasks tables for workspace %s", workspace_id)
 
-    # Vector store cleanup
-    try:
-        from backend.database.vector_db import delete_all_vector_store_documents
-        delete_all_vector_store_documents(workspace_id)
-        logger.info("Cleared vector store for workspace %s", workspace_id)
-    except Exception:
-        logger.exception("Failed to clear vector store for workspace %s", workspace_id)
+    # Vector store cleanup (off event loop, propagate failure instead of false 200)
+    from backend.database.vector_db import delete_all_vector_store_documents
+    await asyncio.to_thread(delete_all_vector_store_documents, workspace_id)
+    logger.info("Cleared vector store for workspace %s", workspace_id)
 
     # Delete legacy flat files outside ws_{workspace_id}/ only when unreferenced by other workspaces.
     for raw_path in workspace_paths:
@@ -409,13 +458,22 @@ async def reset_database(workspace_id: int):
         ):
             try:
                 os.remove(resolved_path)
+            except FileNotFoundError:
+                pass
             except OSError:
                 logger.exception("Failed to remove unshared legacy file during reset for workspace %s", workspace_id)
 
     logger.info("Database reset complete for workspace %s", workspace_id)
 
 
-async def process_document_background(task_id: int, file_path: str, workspace_id: int, conversation_id: int = None):
+async def process_document_background(
+    task_id: int,
+    file_path: str,
+    workspace_id: int,
+    conversation_id: int = None,
+    extra_metadata: dict | None = None,
+    on_complete=None,
+):
     """
     Background worker function that updates task status while executing document ingestion.
     """
@@ -429,7 +487,13 @@ async def process_document_background(task_id: int, file_path: str, workspace_id
             message="Task started in background worker...", 
             status="PROCESSING"
         )
-        num_chunks = await process_document(file_path, workspace_id, conversation_id=conversation_id, task_id=task_id)
+        num_chunks = await process_document(
+            file_path,
+            workspace_id,
+            conversation_id=conversation_id,
+            task_id=task_id,
+            extra_metadata=extra_metadata,
+        )
         await update_document_task_status(task_id, status="COMPLETED", chunks_processed=num_chunks)
         await progress_manager.publish(
             task_id, 
@@ -439,11 +503,14 @@ async def process_document_background(task_id: int, file_path: str, workspace_id
             status="COMPLETED",
             chunks_processed=num_chunks
         )
-        print(f"Background task {task_id} completed successfully with {num_chunks} chunks.")
+        logger.info("Background task %s completed successfully with %s chunks.", task_id, num_chunks)
     except Exception:
         logger.exception("Background task %s failed", task_id)
         safe_error = "Document processing failed."
-        await update_document_task_status(task_id, status="FAILED", error_message=safe_error)
+        try:
+            await update_document_task_status(task_id, status="FAILED", error_message=safe_error)
+        except Exception:
+            logger.exception("Failed to update FAILED status for task %s", task_id)
         await progress_manager.publish(
             task_id,
             stage="FAILED",
@@ -452,3 +519,9 @@ async def process_document_background(task_id: int, file_path: str, workspace_id
             status="FAILED",
             error_message=safe_error,
         )
+    finally:
+        if on_complete is not None:
+            try:
+                on_complete()
+            except Exception:
+                pass

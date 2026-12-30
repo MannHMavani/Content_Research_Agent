@@ -92,8 +92,8 @@ def _resolve_addr_info(hostname: str, port: int):
     return socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
 
 
-def _validate_resolved_ips(addr_info) -> None:
-    resolved_ips = {item[4][0] for item in addr_info}
+def _validate_resolved_ips(addr_info) -> list[str]:
+    resolved_ips = list(dict.fromkeys(item[4][0] for item in addr_info))
     if not resolved_ips:
         raise HTTPException(status_code=400, detail="No IP address found for domain.")
 
@@ -112,6 +112,7 @@ def _validate_resolved_ips(addr_info) -> None:
                 )
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid IP address detected.")
+    return resolved_ips
 
 
 def validate_public_url(url: str) -> str:
@@ -135,10 +136,10 @@ def validate_public_url(url: str) -> str:
     return normalized_url
 
 
-async def validate_public_url_async(url: str) -> str:
+async def validate_public_url_with_ip_async(url: str) -> tuple[str, str, int, list[str]]:
     """
-    Non-blocking async variant of validate_public_url that runs DNS resolution
-    in a worker thread so FastAPI's event loop is never blocked.
+    Non-blocking async validator returning `(normalized_url, hostname, port, validated_ips)`.
+    Allows HTTP clients to pin connections to the already-validated IP to prevent DNS rebinding.
     """
     normalized_url, hostname, port = _parse_and_validate_url_target(url)
 
@@ -150,6 +151,15 @@ async def validate_public_url_async(url: str) -> str:
         logger.warning("DNS resolution failed for %s: %s", hostname, e)
         raise HTTPException(status_code=400, detail="DNS resolution failed.")
 
-    _validate_resolved_ips(addr_info)
+    resolved_ips = _validate_resolved_ips(addr_info)
+    return normalized_url, hostname, port, resolved_ips
+
+
+async def validate_public_url_async(url: str) -> str:
+    """
+    Non-blocking async variant of validate_public_url that runs DNS resolution
+    in a worker thread so FastAPI's event loop is never blocked.
+    """
+    normalized_url, _hostname, _port, _ips = await validate_public_url_with_ip_async(url)
     return normalized_url
 

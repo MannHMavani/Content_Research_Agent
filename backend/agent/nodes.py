@@ -63,6 +63,25 @@ async def execute_web_search(query: str, max_results: int = 3) -> List[str]:
         print(f"Web search failed for '{query}': {e}")
         return []
 
+def _format_bounded_chat_history(messages, max_messages: int = 8, max_chars: int = 2400) -> str:
+    """Formats recent chat messages within a strict character budget to prevent TPM overflow."""
+    if not messages:
+        return "No previous chat history."
+    lines: List[str] = []
+    total = 0
+    for msg in reversed(list(messages)[-max_messages:]):
+        role = "User" if getattr(msg, "type", "") == "human" else "AI"
+        content = str(getattr(msg, "content", "") or "").strip()
+        if len(content) > 600:
+            content = content[:600] + "..."
+        line = f"{role}: {content}\n"
+        if lines and total + len(line) > max_chars:
+            break
+        lines.append(line)
+        total += len(line)
+    return "".join(reversed(lines)) if lines else "No previous chat history."
+
+
 def budget_and_deduplicate_evidence(docs: List[str], max_chars: int = 7500) -> str:
     """
     Budgets and deduplicates evidence excerpts to strictly guarantee that prompt tokens
@@ -73,18 +92,20 @@ def budget_and_deduplicate_evidence(docs: List[str], max_chars: int = 7500) -> s
 
     selected = []
     current_len = 0
-    seen_prefixes = set()
+    seen_signatures = set()
 
     for doc in docs:
         doc_clean = doc.strip()
         if not doc_clean:
             continue
 
-        # Deduplicate using normalized prefix signature
-        prefix = doc_clean[:90].lower()
-        if prefix in seen_prefixes:
+        # Deduplicate using body signature (after "\nContent:") so long media/file headers
+        # never cause distinct chunks from the same file or timestamp to collide.
+        sig_source = doc_clean.split("\nContent:", 1)[1].strip() if "\nContent:" in doc_clean else doc_clean
+        signature = (doc_clean[:40].lower(), sig_source[:120].lower(), len(sig_source))
+        if signature in seen_signatures:
             continue
-        seen_prefixes.add(prefix)
+        seen_signatures.add(signature)
 
         doc_len = len(doc_clean)
         if current_len + doc_len > max_chars:
@@ -101,16 +122,42 @@ def budget_and_deduplicate_evidence(docs: List[str], max_chars: int = 7500) -> s
         result += f"\n\n[Context Budget: Packed top {len(selected)} prioritized excerpts from {len(docs)} total gathered sources to stay within API rate limit budget]"
     return result
 
+
+def _extract_balanced_json_object(text: str) -> str | None:
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    return None
+
+
 def parse_llm_json(response) -> dict:
     """Helper to parse JSON from LLMs that may include <think>...</think> reasoning tags or markdown blocks."""
     text = getattr(response, "content", str(response))
     text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL).strip()
-    match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL)
-    if match:
-        raw_json = match.group(1).strip()
-    else:
-        match = re.search(r'(\{.*?\})', text, re.DOTALL)
-        raw_json = match.group(1).strip() if match else text
+    match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', text, re.DOTALL)
+    candidate = match.group(1).strip() if match else text
+    raw_json = _extract_balanced_json_object(candidate) or candidate
     return json.loads(raw_json)
 
 async def router_node(state: AgentState):
@@ -238,7 +285,7 @@ async def retrieve_node(state: AgentState):
         # Multimodal formatting for LLM prompt context injection
         if media_type == "image":
             image_url = _derive_storage_url(source_path, filename, d.metadata)
-            entry = f"Source: {filename} (Image File, available at URL: {image_url})\nContent: {d.page_content}"
+            entry = f"Source: {filename} (Image File, Frame Image URL: {image_url})\nContent: {d.page_content}"
         elif media_type == "audio":
             t = d.metadata.get("timestamp", "00:00")
             media_url = _derive_storage_url(source_path, filename)
@@ -274,15 +321,8 @@ async def run_tool(state: AgentState, chain, name: str):
     context = budget_and_deduplicate_evidence(docs, max_chars=7500)
     question = state.get("question", "")
     
-    # Format chat history
-    messages = state.get("messages", [])
-    chat_history_str = ""
-    for msg in messages:
-        role = "User" if msg.type == "human" else "AI"
-        chat_history_str += f"{role}: {msg.content}\n"
-    
-    if not chat_history_str:
-        chat_history_str = "No previous chat history."
+    # Format bounded chat history
+    chat_history_str = _format_bounded_chat_history(state.get("messages", []), max_messages=8, max_chars=2400)
 
     try:
         result = await chain.ainvoke({"context": context, "question": question, "chat_history": chat_history_str})
@@ -355,25 +395,32 @@ async def evaluate_context_node(state: AgentState):
     """
     Evaluates if the retrieved documents contain sufficient context to answer the question.
     """
-    if state.get("is_deep_research", False):
-        print("Deep Research active: skipping preliminary web fallback to enter iterative investigation loop.")
+    forced_mode = state.get("forced_mode")
+    question = state.get("question", "").lower()
+    if (
+        state.get("is_deep_research", False)
+        or forced_mode == "deep_research"
+        or re.search(
+            r"\b(?:deep research|deep dive|investigate in depth|comprehensive analysis|multi-hop|thorough investigation|autonomous research)\b",
+            question,
+        )
+    ):
+        logger.info("Deep Research active: skipping preliminary web fallback to enter iterative investigation loop.")
         return {"needs_search": False}
 
     docs = state.get("documents", [])
     if not docs:
-        print("No documents retrieved from local database. Web search is required.")
+        logger.info("No documents retrieved from local database. Web search is required.")
         return {"needs_search": True}
 
-    question = state.get("question", "").lower()
-    
     # If the user explicitly asks for web search or online info
     if any(k in question for k in ["search web", "google this", "online", "latest news", "internet search"]):
-        print("Web search explicitly requested by user.")
+        logger.info("Web search explicitly requested by user.")
         return {"needs_search": True}
 
     # If local documents are found and user refers to their files or general query, skip slow web search
     if len(docs) > 0:
-        print(f"Local context found ({len(docs)} chunks). Using local documents without external search latency.")
+        logger.info("Local context found (%d chunks). Using local documents without external search latency.", len(docs))
         return {"needs_search": False}
 
     return {"needs_search": False}
@@ -519,7 +566,7 @@ async def parallel_investigator_node(state: AgentState):
 
                 if media_type == "image":
                     image_url = _derive_storage_url(src, fn, d.metadata)
-                    entry = f"Source: {fn} (Image File, URL: {image_url})\nContent: {content_text}"
+                    entry = f"Source: {fn} (Image File, Frame Image URL: {image_url})\nContent: {content_text}"
                 elif media_type == "video":
                     t = d.metadata.get("timestamp", "00:00")
                     media_url = _derive_storage_url(src, fn)
@@ -638,7 +685,9 @@ Respond with valid JSON ONLY:
 """
     )
 
-    context_snippet = "\n---\n".join(documents[:6]) if documents else "No evidence collected yet."
+    # Sample the most recently gathered evidence (plus initial seed) so Hop 1+ additions are evaluated
+    sample_docs = (documents[:2] + documents[-6:]) if len(documents) > 8 else documents
+    context_snippet = "\n---\n".join(sample_docs) if sample_docs else "No evidence collected yet."
     if len(context_snippet) > 4000:
         context_snippet = context_snippet[:4000] + "\n...(truncated for evaluation)"
 
@@ -700,13 +749,7 @@ async def deep_synthesizer_node(state: AgentState):
     sub_questions = state.get("sub_questions", [])
     sub_qs_str = "\n".join(f"- {q}" for q in sub_questions) if sub_questions else "Direct query investigation."
 
-    messages = state.get("messages", [])
-    chat_history_str = ""
-    for msg in messages:
-        role = "User" if msg.type == "human" else "AI"
-        chat_history_str += f"{role}: {msg.content}\n"
-    if not chat_history_str:
-        chat_history_str = "No previous chat history."
+    chat_history_str = _format_bounded_chat_history(state.get("messages", []), max_messages=8, max_chars=2400)
 
     try:
         result = await deep_research_chain.ainvoke({
@@ -727,7 +770,7 @@ async def deep_synthesizer_node(state: AgentState):
         err_str = str(e)
         # Resilient TPM / 413 fallback
         if any(k in err_str.lower() for k in ["413", "rate_limit", "tpm", "tokens", "too large"]):
-            print(f"TPM limit encountered ({err_str}). Retrying with compacted context and higher capacity tier...")
+            logger.warning("TPM limit encountered (%s). Retrying with compacted context and history...", err_str)
             try:
                 await safe_dispatch_step(
                     "synthesize",
@@ -736,6 +779,7 @@ async def deep_synthesizer_node(state: AgentState):
                     "active"
                 )
                 compact_context = budget_and_deduplicate_evidence(docs, max_chars=4000)
+                compact_history = _format_bounded_chat_history(state.get("messages", []), max_messages=4, max_chars=800)
                 fallback_llm = get_llm(streaming=False, max_tokens=1500, model=settings.FALLBACK_LLM_MODEL)
                 from langchain_core.output_parsers import StrOutputParser
                 from backend.agent.tools import deep_research_prompt
@@ -744,7 +788,7 @@ async def deep_synthesizer_node(state: AgentState):
                     "context": compact_context,
                     "question": question,
                     "sub_questions": sub_qs_str,
-                    "chat_history": chat_history_str
+                    "chat_history": compact_history
                 })
                 await safe_dispatch_step(
                     "synthesize",

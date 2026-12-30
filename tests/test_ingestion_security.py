@@ -78,8 +78,10 @@ def test_upload_sanitizes_traversal_filename_and_isolates_workspace(isolated_sto
         captured["filename"] = filename
         return 42
 
-    def fake_bg(task_id, file_path, ws_id, conversation_id=None):
+    def fake_bg(task_id, file_path, ws_id, conversation_id=None, **kwargs):
         captured["file_path"] = file_path
+        if kwargs.get("on_complete"):
+            kwargs["on_complete"]()
 
     monkeypatch.setattr(ingestion_router, "check_content_duplicate", AsyncMock(return_value=None))
     monkeypatch.setattr(ingestion_router, "create_document_task", fake_create_task)
@@ -150,8 +152,10 @@ def test_paste_sanitizes_traversal_filename(isolated_storage, monkeypatch):
         captured["filename"] = filename
         return 7
 
-    def fake_bg(task_id, file_path, ws_id, conversation_id=None):
+    def fake_bg(task_id, file_path, ws_id, conversation_id=None, **kwargs):
         captured["file_path"] = file_path
+        if kwargs.get("on_complete"):
+            kwargs["on_complete"]()
 
     monkeypatch.setattr(ingestion_router, "check_content_duplicate", AsyncMock(return_value=None))
     monkeypatch.setattr(ingestion_router, "create_document_task", fake_create_task)

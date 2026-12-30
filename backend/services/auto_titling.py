@@ -51,7 +51,8 @@ async def generate_conversation_title(user_message: str) -> str:
         response = await asyncio.wait_for(llm.ainvoke(messages), timeout=2.5)
         raw_title = response.content if hasattr(response, "content") else str(response)
 
-        # Clean up any potential markdown formatting, quotes, or trailing periods
+        # Strip reasoning <think> blocks, markdown formatting, quotes, or trailing periods
+        raw_title = re.sub(r'<think>.*?</think>', '', str(raw_title or ''), flags=re.DOTALL).strip()
         cleaned = re.sub(r'["\'`*_#]', '', raw_title).strip()
         cleaned = re.sub(r'^(Title|Topic|Subject):\s*', '', cleaned, flags=re.IGNORECASE).strip()
         cleaned = re.sub(r'\.+$', '', cleaned).strip()
@@ -79,9 +80,9 @@ async def maybe_auto_title_conversation(conversation_id: int, workspace_id: int,
             return None
 
         current_title = (conv.get("title") or "").strip()
-        # Only auto-title if it's currently a default/generic placeholder
+        # Only auto-title exact generic placeholders (never overwrite user titles like "New Chat for Q4 Budget")
         default_titles = {"new chat", "untitled", "research session", "new session"}
-        if current_title.lower() in default_titles or current_title.lower().startswith("new chat"):
+        if current_title.lower() in default_titles:
             new_title = await generate_conversation_title(user_message)
             if new_title and new_title != current_title:
                 await rename_conversation(conversation_id, new_title, workspace_id)

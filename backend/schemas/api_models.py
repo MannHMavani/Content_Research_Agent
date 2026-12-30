@@ -1,5 +1,6 @@
 from typing import Any, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
 
 class PasteRequest(BaseModel):
     """
@@ -16,6 +17,7 @@ class PasteRequest(BaseModel):
     filename: str = "pasted_content"
     conversation_id: Optional[int] = None
 
+
 class StandardResponse(BaseModel):
     """
     Standardized API response model for both success and error payloads.
@@ -31,6 +33,7 @@ class StandardResponse(BaseModel):
     data: Optional[Any] = None
     error: Optional[Any] = None
 
+
 class ChatRequest(BaseModel):
     """
     Input schema for the chat and research tool endpoints.
@@ -44,19 +47,52 @@ class ChatRequest(BaseModel):
     conversation_id: Optional[int] = None
     mode: Optional[str] = None
 
+    @field_validator("message")
+    @classmethod
+    def _validate_message(cls, v: str) -> str:
+        stripped = (v or "").strip()
+        if not stripped:
+            raise ValueError("Message cannot be empty or whitespace.")
+        return stripped
+
+
 class CreateConversationRequest(BaseModel):
     title: str = "New Chat"
 
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str) -> str:
+        stripped = (v or "").strip()
+        if not stripped:
+            return "New Chat"
+        if len(stripped) > 200:
+            raise ValueError("Conversation title must be 200 characters or fewer.")
+        return stripped
+
+
 class RenameConversationRequest(BaseModel):
     title: str
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str) -> str:
+        stripped = (v or "").strip()
+        if not stripped:
+            raise ValueError("Conversation title cannot be empty.")
+        if len(stripped) > 200:
+            raise ValueError("Conversation title must be 200 characters or fewer.")
+        return stripped
+
 
 class UrlIngestRequest(BaseModel):
     url: str
     conversation_id: Optional[int] = None
 
+
 class YouTubeIngestRequest(BaseModel):
     url: str
     conversation_id: Optional[int] = None
+
 
 class GitHubIngestRequest(BaseModel):
     url: str

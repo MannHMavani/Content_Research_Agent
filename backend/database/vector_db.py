@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 import chromadb
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
@@ -7,6 +8,8 @@ from backend.config.settings import settings
 
 logger = logging.getLogger(__name__)
 _CHROMA_NOT_FOUND_ERROR = getattr(getattr(chromadb, "errors", None), "NotFoundError", None)
+_embeddings_lock = threading.Lock()
+_chroma_client_lock = threading.Lock()
 
 
 def _is_missing_collection_error(exc: Exception) -> bool:
@@ -20,8 +23,10 @@ _embeddings = None
 def get_embeddings():
     global _embeddings
     if _embeddings is None:
-        # Load local sentence transformers model
-        _embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+        with _embeddings_lock:
+            if _embeddings is None:
+                # Load local sentence transformers model once across concurrent threads
+                _embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
     return _embeddings
 
 # Place Chroma DB in storage directory alongside sqlite db
@@ -32,8 +37,10 @@ _chroma_client = None
 def get_raw_chroma_client():
     global _chroma_client
     if _chroma_client is None:
-        os.makedirs(PERSIST_DIRECTORY, exist_ok=True)
-        _chroma_client = chromadb.PersistentClient(path=PERSIST_DIRECTORY)
+        with _chroma_client_lock:
+            if _chroma_client is None:
+                os.makedirs(PERSIST_DIRECTORY, exist_ok=True)
+                _chroma_client = chromadb.PersistentClient(path=PERSIST_DIRECTORY)
     return _chroma_client
 
 def get_vector_store(workspace_id: int = None) -> Chroma:

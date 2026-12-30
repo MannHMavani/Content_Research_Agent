@@ -3,10 +3,14 @@ import shutil
 import subprocess
 import glob
 import uuid
+import logging
 from backend.config.settings import settings
 from backend.services.multimodal.audio_processor import process_audio_file, format_timestamp
 from backend.services.multimodal.image_processor import caption_image_with_vision
 from backend.utils.file_paths import get_workspace_frames_dir
+
+logger = logging.getLogger(__name__)
+FFMPEG_TIMEOUT_SECONDS = 300
 
 
 def get_ffmpeg_path() -> str:
@@ -62,7 +66,13 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
             "-ac", "1",
             temp_audio_path
         ]
-        subprocess.run(ffmpeg_audio_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(
+            ffmpeg_audio_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+        )
         
         # Transcribe using our audio processor
         audio_chunks = process_audio_file(temp_audio_path)
@@ -89,23 +99,34 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
         except Exception:
             pass
 
-    # 3. Extract visual keyframes every 10 seconds using FFmpeg
-    # Save the frame images in our public frames directory so the web UI can play/render them!
+    # 3. Extract up to 3 visual keyframes (1 every 10s) into a unique slot directory
+    slot_id = uuid.uuid4().hex[:8]
+    slot_dir = os.path.join(frames_dir, slot_id) if workspace_id is not None else frames_dir
+    frame_ws_segment = f"{ws_segment}{slot_id}/" if workspace_id is not None else ws_segment
+    os.makedirs(slot_dir, exist_ok=True)
     try:
-        print(f"Extracting visual keyframes from video: {filename}...")
-        frame_pattern = os.path.join(frames_dir, f"{base_name_no_ext}_frame_%03d.jpg")
-        
+        logger.info("Extracting visual keyframes from video: %s", filename)
+        frame_pattern = os.path.join(slot_dir, f"{base_name_no_ext}_frame_%03d.jpg")
+
         ffmpeg_frame_cmd = [
             ffmpeg_path, "-y",
             "-i", file_path,
             "-vf", "fps=1/10",  # Extract 1 frame every 10 seconds
+            "-frames:v", "3",   # Cap output at 3 keyframes so extra JPEGs never leak on disk
             "-q:v", "2",        # High quality JPG
             frame_pattern
         ]
-        subprocess.run(ffmpeg_frame_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        
-        # 4. Describe up to 3 keyframes concurrently using ThreadPoolExecutor for speed
-        extracted_frames = sorted(glob.glob(os.path.join(frames_dir, f"{base_name_no_ext}_frame_*.jpg")))[:3]
+        subprocess.run(
+            ffmpeg_frame_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+        )
+
+        # 4. Describe extracted keyframes concurrently (escape glob metacharacters in filename)
+        escaped_base = glob.escape(base_name_no_ext)
+        extracted_frames = sorted(glob.glob(os.path.join(slot_dir, f"{escaped_base}_frame_*.jpg")))[:3]
         
         import concurrent.futures
         from urllib.parse import quote
@@ -116,14 +137,14 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
             timestamp_str = format_timestamp(seconds)
             
             try:
-                print(f"Captioning frame {idx + 1} ({timestamp_str})...")
+                logger.info("Captioning frame %s (%s)...", idx + 1, timestamp_str)
                 caption = caption_image_with_vision(frame_path)
             except Exception as e:
-                print(f"Vision API fallback on frame {frame_path} ({e}). Using Native Apple Vision OCR...")
+                logger.warning("Vision API fallback on frame %s (%s). Using OCR...", frame_path, e)
                 from backend.services.multimodal.image_processor import extract_text_via_local_ocr
                 caption = extract_text_via_local_ocr(frame_path)
                 
-            relative_frame_url = f"/storage/extracted_frames/{ws_segment}{quote(os.path.basename(frame_path))}"
+            relative_frame_url = f"/storage/extracted_frames/{frame_ws_segment}{quote(os.path.basename(frame_path))}"
             content_text = (
                 f"Video Visual Frame ({filename}) at [{timestamp_str}]:\n"
                 f"Frame Image URL: {relative_frame_url}\n"

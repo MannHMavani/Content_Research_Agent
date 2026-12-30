@@ -8,16 +8,32 @@ from fastapi import HTTPException
 from backend.config.settings import settings
 from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_filename
 
+from urllib.parse import parse_qs, urlparse
+
+
 def extract_youtube_video_id(url: str) -> str:
-    """Extracts 11-character video ID from various YouTube URL formats."""
-    patterns = [
-        r'(?:v=|\/v\/|youtu\.be\/|embed\/|shorts\/)([0-9A-Za-z_-]{11})',
-        r'^([0-9A-Za-z_-]{11})$'
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1)
+    """Extracts 11-character video ID strictly from official YouTube URL formats (or raw ID)."""
+    raw = (url or "").strip()
+    if re.fullmatch(r'[0-9A-Za-z_-]{11}', raw):
+        return raw
+
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        candidate = path.strip("/").split("/")[0] if path.strip("/") else ""
+        if re.fullmatch(r'[0-9A-Za-z_-]{11}', candidate):
+            return candidate
+    elif host == "youtube.com" or host.endswith(".youtube.com"):
+        if path.startswith(("/shorts/", "/embed/", "/live/", "/v/")):
+            parts = [p for p in path.split("/") if p]
+            if len(parts) >= 2 and re.fullmatch(r'[0-9A-Za-z_-]{11}', parts[1]):
+                return parts[1]
+        v_vals = parse_qs(parsed.query).get("v") or []
+        if v_vals and re.fullmatch(r'[0-9A-Za-z_-]{11}', v_vals[0]):
+            return v_vals[0]
+
     raise HTTPException(status_code=400, detail="Invalid YouTube URL. Please provide a valid YouTube watch, shorts, or share link.")
 
 def format_timestamp(seconds: float) -> str:
@@ -120,6 +136,7 @@ def _download_and_transcribe_youtube_audio_sync(video_id: str) -> str | None:
             'format': 'm4a/bestaudio/best',
             'outtmpl': temp_audio_template,
             'max_filesize': 25 * 1024 * 1024,  # Max 25 MB
+            'socket_timeout': 30,
             'quiet': True,
             'no_warnings': True,
             'noplaylist': True
@@ -139,6 +156,12 @@ def _download_and_transcribe_youtube_audio_sync(video_id: str) -> str | None:
         print(f"Audio fallback failed for {video_id}: {e}")
         return None
     finally:
+        import glob
+        for p in glob.glob(os.path.join(temp_dir, f"yt_audio_{glob.escape(video_id)}_*")):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
         if downloaded_audio_path and os.path.exists(downloaded_audio_path):
             try:
                 os.remove(downloaded_audio_path)

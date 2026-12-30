@@ -104,15 +104,14 @@ def process_image_file(file_path: str) -> list:
         
     filename = os.path.basename(file_path)
     
-    # 1. Extract metadata
+    # 1. Extract metadata and fail fast on corrupt / non-image files
     try:
         with Image.open(file_path) as img:
             width, height = img.size
             img_format = img.format
             mode = img.mode
     except Exception as e:
-        print(f"Error reading image metadata for {filename}: {e}")
-        width, height, img_format, mode = 0, 0, "Unknown", "RGB"
+        raise ValueError(f"Invalid or corrupted image file '{filename}': {e}") from e
         
     file_size_kb = round(os.path.getsize(file_path) / 1024, 2)
     

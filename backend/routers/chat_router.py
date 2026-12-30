@@ -10,32 +10,67 @@ from backend.database.database import (
     get_knowledge_graph_data
 )
 from langchain_core.messages import HumanMessage, AIMessage
-from backend.utils.dependencies import get_current_user, get_current_user_ws
+from backend.utils.dependencies import get_current_user, get_current_user_ws, get_workspace_id, parse_workspace_id
 from backend.services.auto_titling import maybe_auto_title_conversation
 
 logger = logging.getLogger(__name__)
+
+_MAX_HISTORY_MESSAGES = 12
+_ERROR_GENERATION_PREFIXES = (
+    "Error generating response.",
+    "Error generating deep research report.",
+)
 
 router = APIRouter(
     prefix="/tools", 
     tags=["Research Tools"]
 )
 
-def get_workspace_id(current_user: dict) -> int:
-    """Helper to extract workspace identifier from JWT payload."""
-    workspace_id = current_user.get("workspace_id")
-    if not workspace_id:
-        raise HTTPException(status_code=401, detail="Workspace identity could not be established.")
-    return int(workspace_id)
+
+def _is_error_generation(text: str) -> bool:
+    return isinstance(text, str) and text.startswith(_ERROR_GENERATION_PREFIXES)
+
+
+def _extract_chunk_text(chunk) -> str:
+    content = getattr(chunk, "content", chunk)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
+def _parse_ws_conversation_id(raw_id) -> int | None:
+    if raw_id is None:
+        return None
+    if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+        raise ValueError("Invalid conversation_id")
+    return raw_id
+
+
+async def _safe_ws_send(websocket: WebSocket, payload: dict) -> bool:
+    try:
+        await websocket.send_json(payload)
+        return True
+    except (WebSocketDisconnect, RuntimeError):
+        return False
+
 
 async def run_agent(message: str, force_mode: str = None, conversation_id: int = None, workspace_id: int = None):
     try:
-        # Load history if conversation_id is provided
+        # Load recent history if conversation_id is provided
         history_msgs = []
-        if conversation_id:
-            if workspace_id and not await verify_conversation_owner(conversation_id, workspace_id):
+        if conversation_id is not None:
+            if workspace_id is not None and not await verify_conversation_owner(conversation_id, workspace_id):
                 raise HTTPException(status_code=403, detail="Access denied to this conversation.")
             db_msgs = await get_messages(conversation_id, workspace_id=workspace_id)
-            for msg in db_msgs:
+            for msg in db_msgs[-_MAX_HISTORY_MESSAGES:]:
                 if msg["role"] == "user":
                     history_msgs.append(HumanMessage(content=msg["content"]))
                 elif msg["role"] == "bot":
@@ -44,8 +79,8 @@ async def run_agent(message: str, force_mode: str = None, conversation_id: int =
         initial_state = {
             "question": message, 
             "messages": history_msgs, 
-            "conversation_id": conversation_id or 0,
-            "workspace_id": workspace_id or 0
+            "conversation_id": conversation_id if conversation_id is not None else 0,
+            "workspace_id": workspace_id if workspace_id is not None else 0
         }
         
         # Pass explicit mode via state so router_node honors it without mutating the user's message
@@ -57,19 +92,20 @@ async def run_agent(message: str, force_mode: str = None, conversation_id: int =
 
         # Make sure to run agent asynchronously
         result = await research_agent.ainvoke(initial_state)
+        generation = result.get("generation", "")
         
-        # Save to DB if conversation is valid
+        # Save to DB only when conversation is valid and generation is not a synthetic error string
         new_title = None
-        if conversation_id:
+        if conversation_id is not None and generation and not _is_error_generation(generation):
             await add_message(conversation_id, "user", message)
-            await add_message(conversation_id, "bot", result["generation"])
-            if workspace_id:
+            await add_message(conversation_id, "bot", generation)
+            if workspace_id is not None:
                 new_title = await maybe_auto_title_conversation(conversation_id, workspace_id, message)
 
         return success_response(
             message="Answer Fetched Successful",
             data={
-                "answer": result["generation"],
+                "answer": generation,
                 "title": new_title
             }
         )
@@ -140,39 +176,54 @@ async def get_graph(
 @router.websocket("/ws/chat")
 async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_current_user_ws)):
     await websocket.accept()
-    workspace_id = user_payload.get("workspace_id")
-    if not workspace_id:
+    try:
+        workspace_id = parse_workspace_id(user_payload)
+    except ValueError:
         await websocket.close(code=4001, reason="Workspace identity missing")
         return
-    workspace_id = int(workspace_id)
     
     try:
         while True:
             # Expecting message JSON format: {"message": "...", "conversation_id": ...}
             try:
                 data = await websocket.receive_json()
+            except WebSocketDisconnect:
+                raise
+            except ValueError:
+                await _safe_ws_send(websocket, {"type": "error", "message": "Invalid JSON payload."})
+                continue
             except Exception:
-                # Break if client sent invalid JSON or closed connection without proper disconnect event
                 break
 
-            message = data.get("message")
-            conversation_id = data.get("conversation_id")
+            if not isinstance(data, dict):
+                await _safe_ws_send(websocket, {"type": "error", "message": "Invalid message payload."})
+                continue
+
+            raw_message = data.get("message")
+            message = raw_message.strip() if isinstance(raw_message, str) else ""
+            raw_conversation_id = data.get("conversation_id")
             mode = data.get("mode")
 
             if not message:
-                await websocket.send_json({"type": "error", "message": "Missing message content."})
+                await _safe_ws_send(websocket, {"type": "error", "message": "Missing message content."})
                 continue
 
-            if conversation_id:
+            try:
+                conversation_id = _parse_ws_conversation_id(raw_conversation_id)
+            except ValueError:
+                await _safe_ws_send(websocket, {"type": "error", "message": "Invalid conversation_id."})
+                continue
+
+            if conversation_id is not None:
                 if not await verify_conversation_owner(conversation_id, workspace_id):
-                    await websocket.send_json({"type": "error", "message": "Access denied to this conversation."})
+                    await _safe_ws_send(websocket, {"type": "error", "message": "Access denied to this conversation."})
                     continue
 
-            # Load history if conversation_id is provided
+            # Load recent history if conversation_id is provided
             history_msgs = []
-            if conversation_id:
+            if conversation_id is not None:
                 db_msgs = await get_messages(conversation_id, workspace_id=workspace_id)
-                for msg in db_msgs:
+                for msg in db_msgs[-_MAX_HISTORY_MESSAGES:]:
                     if msg["role"] == "user":
                         history_msgs.append(HumanMessage(content=msg["content"]))
                     elif msg["role"] == "bot":
@@ -181,7 +232,7 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
             initial_state = {
                 "question": message,
                 "messages": history_msgs,
-                "conversation_id": conversation_id or 0,
+                "conversation_id": conversation_id if conversation_id is not None else 0,
                 "workspace_id": workspace_id
             }
 
@@ -193,7 +244,8 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                     initial_state["max_hops"] = 2
 
             # Inform frontend we have started generating
-            await websocket.send_json({"type": "start"})
+            if not await _safe_ws_send(websocket, {"type": "start"}):
+                break
 
             full_response = ""
             try:
@@ -215,32 +267,10 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                     elif event_type == "on_chat_model_stream":
                         if node_name in ["summarize", "qa", "compare", "extract", "insight", "deep_synthesizer"] or (not node_name and "evaluate" not in event.get("name", "") and "router" not in event.get("name", "") and "decomposer" not in event.get("name", "") and "gap" not in event.get("name", "")):
                             chunk = event["data"]["chunk"]
-                            text = getattr(chunk, "content", str(chunk))
+                            text = _extract_chunk_text(chunk)
                             if text:
                                 full_response += text
                                 await websocket.send_json({"type": "chunk", "text": text})
-
-                    # 3. Node Start Lifecycle Fallback
-                    elif event_type == "on_chain_start" and node_name in ["query_decomposer", "parallel_investigator", "gap_analyzer", "deep_synthesizer"]:
-                        fallback_titles = {
-                            "query_decomposer": "Deconstructing Research Query",
-                            "parallel_investigator": "Multi-Source Investigation",
-                            "gap_analyzer": "Evaluating Research Completeness",
-                            "deep_synthesizer": "Synthesizing Deep Briefing Report"
-                        }
-                        fallback_details = {
-                            "query_decomposer": "Formulating research hypotheses...",
-                            "parallel_investigator": "Querying workspace documents and web intelligence...",
-                            "gap_analyzer": "Assessing evidence coverage and identifying gaps...",
-                            "deep_synthesizer": "Compiling structured briefing and comparative matrix..."
-                        }
-                        await websocket.send_json({
-                            "type": "research_step",
-                            "step_id": node_name,
-                            "title": fallback_titles.get(node_name, node_name),
-                            "detail": fallback_details.get(node_name, "Processing..."),
-                            "status": "active"
-                        })
 
                     elif event_type == "on_chain_end" and event.get("name") == "LangGraph":
                         output = event.get("data", {}).get("output", {})
@@ -251,26 +281,36 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                             elif gen != full_response:
                                 full_response = gen
                                 await websocket.send_json({"type": "replace", "text": full_response})
+            except WebSocketDisconnect:
+                raise
             except Exception:
                 logger.exception("Error executing agent stream for workspace %s", workspace_id)
-                await websocket.send_json({"type": "error", "message": "An internal error occurred while processing your request."})
+                if not await _safe_ws_send(websocket, {"type": "error", "message": "An internal error occurred while processing your request."}):
+                    break
+                continue
+
+            if _is_error_generation(full_response):
+                if not await _safe_ws_send(websocket, {"type": "error", "message": full_response}):
+                    break
                 continue
 
             # Save to DB if conversation is valid
-            if conversation_id and full_response:
+            if conversation_id is not None and full_response:
                 await add_message(conversation_id, "user", message)
                 await add_message(conversation_id, "bot", full_response)
                 # Check for auto-titling if this is the first exchange
                 new_title = await maybe_auto_title_conversation(conversation_id, workspace_id, message)
                 if new_title:
-                    await websocket.send_json({
+                    if not await _safe_ws_send(websocket, {
                         "type": "title_updated",
                         "conversation_id": conversation_id,
                         "title": new_title
-                    })
+                    }):
+                        break
 
             # Inform frontend generation is finished and send the complete response text
-            await websocket.send_json({"type": "end", "text": full_response})
+            if not await _safe_ws_send(websocket, {"type": "end", "text": full_response}):
+                break
 
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected for workspace: %s", workspace_id)
@@ -281,7 +321,7 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
 @router.post("/chat")
 async def auto_chat(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     return await run_agent(
         request.message, 
@@ -294,34 +334,34 @@ async def auto_chat(request: ChatRequest, current_user: dict = Depends(get_curre
 @router.post("/deep-research")
 async def force_deep_research(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     return await run_agent(request.message, force_mode="deep_research", conversation_id=request.conversation_id, workspace_id=workspace_id)
 
 @router.post("/summarize")
 async def force_summarize(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     return await run_agent(request.message, force_mode="summarize", conversation_id=request.conversation_id, workspace_id=workspace_id)
 
 @router.post("/compare")
 async def force_compare(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     return await run_agent(request.message, force_mode="compare", conversation_id=request.conversation_id, workspace_id=workspace_id)
 
 @router.post("/extract")
 async def force_extract(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     return await run_agent(request.message, force_mode="extract", conversation_id=request.conversation_id, workspace_id=workspace_id)
 
 @router.post("/insight")
 async def force_insight(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     return await run_agent(request.message, force_mode="insight", conversation_id=request.conversation_id, workspace_id=workspace_id)

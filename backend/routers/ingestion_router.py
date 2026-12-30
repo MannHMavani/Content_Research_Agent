@@ -25,7 +25,7 @@ from backend.services.deduplication import compute_bytes_sha256, compute_file_sh
 from backend.services.extractors.web_extractor import extract_web_article
 from backend.services.extractors.youtube_extractor import extract_youtube_transcript
 from backend.services.extractors.github_extractor import extract_github_repo_docs
-from backend.utils.dependencies import get_current_user
+from backend.utils.dependencies import get_current_user, get_workspace_id
 from backend.database.database import (
     _resolve_workspace_deletable_path,
     verify_conversation_owner,
@@ -66,12 +66,26 @@ router = APIRouter(
 )
 
 
-def get_workspace_id(current_user: dict) -> int:
-    """Helper to extract workspace identifier from JWT payload."""
-    workspace_id = current_user.get("workspace_id")
-    if not workspace_id:
-        raise HTTPException(status_code=401, detail="Workspace identity could not be established.")
-    return int(workspace_id)
+# In-flight ingestion dedup guard (prevents concurrent TOCTOU double-indexing)
+_inflight_ingest_keys: set[tuple[int, str]] = set()
+_inflight_lock = asyncio.Lock()
+
+
+async def _try_acquire_inflight(workspace_id: int, key: str | None) -> bool:
+    if not key:
+        return True
+    async with _inflight_lock:
+        token = (workspace_id, key)
+        if token in _inflight_ingest_keys:
+            return False
+        _inflight_ingest_keys.add(token)
+        return True
+
+
+def _release_inflight(workspace_id: int, key: str | None) -> None:
+    if not key:
+        return
+    _inflight_ingest_keys.discard((workspace_id, key))
 
 
 def _cleanup_uploaded_file(file_path: str, workspace_id: int) -> None:
@@ -157,7 +171,7 @@ async def upload_file(
     workspace_id = get_workspace_id(current_user)
 
     # Authorization: ensure the conversation belongs to this workspace.
-    if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
+    if conversation_id is not None and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
     # Sanitize and validate before creating any directory or writing bytes to disk.
@@ -192,7 +206,11 @@ async def upload_file(
         raise HTTPException(status_code=500, detail="Failed to store uploaded file.")
 
     # Content Deduplication Pre-Check (SHA-256) and task enqueue inside cleanup guard
+    inflight_key: str | None = None
     try:
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
         file_hash = await asyncio.to_thread(compute_file_sha256, file_path)
         duplicate = await check_content_duplicate(
             workspace_id=workspace_id,
@@ -221,14 +239,28 @@ async def upload_file(
                 }
             )
 
+        if not await _try_acquire_inflight(workspace_id, file_hash):
+            _cleanup_uploaded_file(file_path, workspace_id)
+            return success_response(
+                message=f"'{safe_filename}' is already being indexed in this workspace.",
+                data={
+                    "already_indexed": True,
+                    "filename": safe_filename,
+                    "status": "PROCESSING"
+                }
+            )
+        inflight_key = file_hash
+
         task_id = await create_document_task(workspace_id, safe_filename, conversation_id=conversation_id)
         background_tasks.add_task(
             process_document_background,
             task_id,
             file_path,
             workspace_id,
-            conversation_id
+            conversation_id,
+            on_complete=lambda _k=file_hash: _release_inflight(workspace_id, _k),
         )
+        inflight_key = None  # ownership transferred to background task
         logger.info("File upload accepted", extra={"filename": safe_filename, "workspace_id": workspace_id})
         return success_response(
             message="File upload accepted and processing in background",
@@ -239,9 +271,13 @@ async def upload_file(
             }
         )
     except HTTPException:
+        if inflight_key:
+            _release_inflight(workspace_id, inflight_key)
         _cleanup_uploaded_file(file_path, workspace_id)
         raise
     except Exception:
+        if inflight_key:
+            _release_inflight(workspace_id, inflight_key)
         _cleanup_uploaded_file(file_path, workspace_id)
         logger.exception("Failed to enqueue upload task for %s", safe_filename)
         raise HTTPException(status_code=500, detail="Failed to enqueue file for processing.")
@@ -256,7 +292,7 @@ async def paste_content(
     Accepts raw text input and enqueues indexing as a background task.
     """
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
     if not request.text.strip():
@@ -297,6 +333,16 @@ async def paste_content(
             }
         )
 
+    if not await _try_acquire_inflight(workspace_id, text_hash):
+        return success_response(
+            message="Pasted content is already being indexed in this workspace.",
+            data={
+                "already_indexed": True,
+                "filename": sanitize_filename(request.filename, fallback="pasted_content"),
+                "status": "PROCESSING"
+            }
+        )
+
     timestamp = int(time.time())
     base_name = sanitize_filename(request.filename, fallback="pasted_content")
     stem, ext = os.path.splitext(base_name)
@@ -314,7 +360,9 @@ async def paste_content(
             task_id,
             file_path,
             workspace_id,
-            request.conversation_id
+            request.conversation_id,
+            extra_metadata={"text_hash": text_hash},
+            on_complete=lambda: _release_inflight(workspace_id, text_hash),
         )
         return success_response(
             message="Pasted content accepted and processing in background",
@@ -325,6 +373,7 @@ async def paste_content(
             }
         )
     except Exception:
+        _release_inflight(workspace_id, text_hash)
         _cleanup_uploaded_file(file_path, workspace_id)
         logger.exception("Failed to enqueue pasted content for workspace %s", workspace_id)
         raise HTTPException(status_code=500, detail="Failed to enqueue pasted content for processing.")
@@ -337,7 +386,7 @@ async def ingest_url(
 ):
     """Scrapes a public web article or documentation page and enqueues it for indexing."""
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
     # Content Deduplication Pre-Check (Canonical URL Hash)
@@ -367,7 +416,18 @@ async def ingest_url(
             }
         )
 
-    clean_filename, file_path = await extract_web_article(request.url, workspace_id=workspace_id)
+    if not await _try_acquire_inflight(workspace_id, url_hash):
+        return success_response(
+            message="Web article is already being indexed in this workspace.",
+            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING"},
+        )
+
+    try:
+        clean_filename, file_path = await extract_web_article(request.url, workspace_id=workspace_id)
+    except Exception:
+        _release_inflight(workspace_id, url_hash)
+        raise
+
     try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
@@ -375,7 +435,9 @@ async def ingest_url(
             task_id,
             file_path,
             workspace_id,
-            request.conversation_id
+            request.conversation_id,
+            extra_metadata={"canonical_url": canonical_url, "url_hash": url_hash},
+            on_complete=lambda _k=url_hash: _release_inflight(workspace_id, _k),
         )
         return success_response(
             message="Web article scraped and queued for indexing",
@@ -385,9 +447,9 @@ async def ingest_url(
                 "status": "PENDING"
             }
         )
-    except Exception as e:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+    except Exception:
+        _release_inflight(workspace_id, url_hash)
+        _cleanup_uploaded_file(file_path, workspace_id)
         logger.exception("Failed to enqueue web article %s", clean_filename)
         raise HTTPException(status_code=500, detail="Failed to enqueue web article for processing.")
 
@@ -399,7 +461,7 @@ async def ingest_youtube(
 ):
     """Extracts transcript from a YouTube video and enqueues it for indexing."""
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
     # Content Deduplication Pre-Check (Canonical YouTube URL Hash)
@@ -429,7 +491,18 @@ async def ingest_youtube(
             }
         )
 
-    clean_filename, file_path = await extract_youtube_transcript(request.url, workspace_id=workspace_id)
+    if not await _try_acquire_inflight(workspace_id, url_hash):
+        return success_response(
+            message="YouTube transcript is already being indexed in this workspace.",
+            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING"},
+        )
+
+    try:
+        clean_filename, file_path = await extract_youtube_transcript(request.url, workspace_id=workspace_id)
+    except Exception:
+        _release_inflight(workspace_id, url_hash)
+        raise
+
     try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
@@ -437,7 +510,9 @@ async def ingest_youtube(
             task_id,
             file_path,
             workspace_id,
-            request.conversation_id
+            request.conversation_id,
+            extra_metadata={"canonical_url": canonical_url, "url_hash": url_hash},
+            on_complete=lambda _k=url_hash: _release_inflight(workspace_id, _k),
         )
         return success_response(
             message="YouTube transcript extracted and queued for indexing",
@@ -447,9 +522,9 @@ async def ingest_youtube(
                 "status": "PENDING"
             }
         )
-    except Exception as e:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+    except Exception:
+        _release_inflight(workspace_id, url_hash)
+        _cleanup_uploaded_file(file_path, workspace_id)
         logger.exception("Failed to enqueue YouTube transcript %s", clean_filename)
         raise HTTPException(status_code=500, detail="Failed to enqueue YouTube transcript for processing.")
 
@@ -461,7 +536,7 @@ async def ingest_github(
 ):
     """Ingests documentation, README, and tree structure from a public GitHub repository."""
     workspace_id = get_workspace_id(current_user)
-    if request.conversation_id and not await verify_conversation_owner(request.conversation_id, workspace_id):
+    if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
     # Content Deduplication Pre-Check (Canonical GitHub URL Hash)
@@ -491,7 +566,18 @@ async def ingest_github(
             }
         )
 
-    clean_filename, file_path = await extract_github_repo_docs(request.url, workspace_id=workspace_id)
+    if not await _try_acquire_inflight(workspace_id, url_hash):
+        return success_response(
+            message="GitHub repository is already being indexed in this workspace.",
+            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING"},
+        )
+
+    try:
+        clean_filename, file_path = await extract_github_repo_docs(request.url, workspace_id=workspace_id)
+    except Exception:
+        _release_inflight(workspace_id, url_hash)
+        raise
+
     try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
@@ -499,7 +585,9 @@ async def ingest_github(
             task_id,
             file_path,
             workspace_id,
-            request.conversation_id
+            request.conversation_id,
+            extra_metadata={"canonical_url": canonical_url, "url_hash": url_hash},
+            on_complete=lambda _k=url_hash: _release_inflight(workspace_id, _k),
         )
         return success_response(
             message="GitHub repository documentation queued for indexing",
@@ -509,9 +597,9 @@ async def ingest_github(
                 "status": "PENDING"
             }
         )
-    except Exception as e:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+    except Exception:
+        _release_inflight(workspace_id, url_hash)
+        _cleanup_uploaded_file(file_path, workspace_id)
         logger.exception("Failed to enqueue GitHub repository %s", clean_filename)
         raise HTTPException(status_code=500, detail="Failed to enqueue GitHub repository for processing.")
 
@@ -553,7 +641,8 @@ async def stream_task_progress(task_id: int, current_user: dict = Depends(get_cu
                 "chunks_processed": task.get("chunks_processed", 0),
                 "error_message": task.get("error_message")
             }
-            yield f"event: {task['status'].lower()}\ndata: {json.dumps(payload)}\n\n"
+            terminal_event = "complete" if task["status"] == "COMPLETED" else "error"
+            yield f"event: {terminal_event}\ndata: {json.dumps(payload)}\n\n"
             return
 
         async for event in progress_manager.subscribe(task_id):
@@ -578,17 +667,20 @@ async def stream_task_progress(task_id: int, current_user: dict = Depends(get_cu
 @router.post("/reset")
 async def reset_database_router(conversation_id: Optional[int] = None, current_user: dict = Depends(get_current_user)):
     """
-    Clears the workspace documents and vectors.
+    Clears documents and vectors for the specified conversation, or the entire workspace if omitted.
     """
     workspace_id = get_workspace_id(current_user)
-    if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
+    if conversation_id is not None and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
     try:
+        if conversation_id is not None:
+            await reset_database(workspace_id, conversation_id=conversation_id)
+            return success_response(message="Conversation reset complete")
         await reset_database(workspace_id)
         return success_response(message="Database reset complete")
     except Exception:
-        logger.exception("Failed to reset workspace %s", workspace_id)
+        logger.exception("Failed to reset workspace %s (conversation_id=%s)", workspace_id, conversation_id)
         raise HTTPException(status_code=500, detail="Failed to reset workspace database.")
 
 @router.delete("/file", response_model=StandardResponse)
@@ -597,7 +689,7 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
     Deletes a specific file physically and removes its chunks from the database.
     """
     workspace_id = get_workspace_id(current_user)
-    if conversation_id and not await verify_conversation_owner(conversation_id, workspace_id):
+    if conversation_id is not None and not await verify_conversation_owner(conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
 
     if not filename or not filename.strip():
@@ -607,12 +699,12 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
         "/" in filename
         or "\\" in filename
         or "\x00" in filename
-        or ".." in filename
+        or filename in (".", "..")
         or sanitize_filename(filename, fallback="") != filename
     ):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
-    # 1. Resolve workspace-owned document paths before deleting DB records
+    # 1. Resolve workspace-owned document paths before deleting any records
     try:
         owned_paths = await get_document_paths_for_file(
             filename,
@@ -623,7 +715,34 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
         logger.exception("Failed to look up document paths for workspace %s", workspace_id)
         raise HTTPException(status_code=500, detail="Failed to remove document records.")
 
-    # 2. Database chunks delete
+    # Guard against wiping multiple distinct uploads sharing the same basename
+    distinct_upload_sources = {
+        p for p in owned_paths
+        if "extracted_frames" not in p.replace("\\", "/").split("/")
+    }
+    if len(distinct_upload_sources) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Multiple distinct files share the name '{filename}'. Please specify a conversation or delete individually.",
+        )
+
+    # 2. When deleting across the whole workspace (conversation_id is None), every matching
+    #    non-frame source is guaranteed orphaned — delete Chroma vectors BEFORE Postgres rows
+    #    so a vector-store failure never leaves DB rows deleted and retries returning 404.
+    if conversation_id is None and owned_paths:
+        pre_orphaned = [
+            raw_path for raw_path in owned_paths
+            if "extracted_frames" not in raw_path.replace("\\", "/").split("/")
+        ]
+        if pre_orphaned:
+            try:
+                from backend.database.vector_db import delete_vector_store_sources
+                await asyncio.to_thread(delete_vector_store_sources, pre_orphaned, workspace_id=workspace_id)
+            except Exception:
+                logger.exception("Failed to remove vector store records for workspace %s", workspace_id)
+                raise HTTPException(status_code=500, detail="Failed to remove document records.")
+
+    # 3. Database chunks delete
     try:
         chunks_deleted = await delete_document_chunks(filename, workspace_id=workspace_id, conversation_id=conversation_id)
     except Exception:
@@ -633,7 +752,7 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
     if not owned_paths and chunks_deleted == 0:
         raise HTTPException(status_code=404, detail="File not found in active workspace")
 
-    # 3. Determine remaining workspace references before deleting vectors or physical files
+    # 4. Determine remaining workspace references before deleting vectors (conversation-scoped) or physical files
     remaining_ws_paths: set[str] = set()
     remaining_resolved_paths: set[str] = set()
     if conversation_id is not None and owned_paths:
@@ -647,24 +766,25 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
             logger.exception("Failed to check remaining workspace paths for workspace %s", workspace_id)
             raise HTTPException(status_code=500, detail="Failed to delete file physically.")
 
-    orphaned_sources: list[str] = []
-    for raw_path in owned_paths:
-        if "extracted_frames" in raw_path.replace("\\", "/").split("/"):
-            continue
-        if raw_path in remaining_ws_paths:
-            continue
-        resolved_info = _resolve_workspace_deletable_path(raw_path, workspace_id)
-        if resolved_info is not None and resolved_info[0] in remaining_resolved_paths:
-            continue
-        orphaned_sources.append(raw_path)
+    if conversation_id is not None:
+        orphaned_sources: list[str] = []
+        for raw_path in owned_paths:
+            if "extracted_frames" in raw_path.replace("\\", "/").split("/"):
+                continue
+            if raw_path in remaining_ws_paths:
+                continue
+            resolved_info = _resolve_workspace_deletable_path(raw_path, workspace_id)
+            if resolved_info is not None and resolved_info[0] in remaining_resolved_paths:
+                continue
+            orphaned_sources.append(raw_path)
 
-    if orphaned_sources:
-        try:
-            from backend.database.vector_db import delete_vector_store_sources
-            await asyncio.to_thread(delete_vector_store_sources, orphaned_sources, workspace_id=workspace_id)
-        except Exception:
-            logger.exception("Failed to remove vector store records for workspace %s", workspace_id)
-            raise HTTPException(status_code=500, detail="Failed to remove document records.")
+        if orphaned_sources:
+            try:
+                from backend.database.vector_db import delete_vector_store_sources
+                await asyncio.to_thread(delete_vector_store_sources, orphaned_sources, workspace_id=workspace_id)
+            except Exception:
+                logger.exception("Failed to remove vector store records for workspace %s", workspace_id)
+                raise HTTPException(status_code=500, detail="Failed to remove document records.")
 
     # 4. Physically delete only resolved paths owned by this workspace (or unshared legacy flat files)
     physical_deleted = False
@@ -687,6 +807,8 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
             if is_scoped:
                 _cleanup_uploaded_file(resolved_path, workspace_id)
             physical_deleted = True
+        except FileNotFoundError:
+            pass
         except OSError:
             logger.exception("Failed to delete file physically for workspace %s", workspace_id)
             raise HTTPException(status_code=500, detail="Failed to delete file physically.")

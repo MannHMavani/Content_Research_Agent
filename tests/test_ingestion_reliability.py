@@ -369,19 +369,22 @@ def test_delete_file_deletes_only_orphaned_sources_when_unreferenced(isolated_st
     orphan_file.parent.mkdir(parents=True, exist_ok=True)
     orphan_file.write_bytes(b"orphan pdf bytes")
 
-    shared_source = str(isolated_storage["upload_dir"] / "ws_1" / "slot3" / "orphan.pdf")
+    shared_source = str(isolated_storage["upload_dir"] / "ws_1" / "extracted_frames" / "orphan.pdf")
+    # Distinct upload paths with identical basename now fail safely with 409 Conflict (H-04).
+    # Verify a non-upload/shared ref in remaining_ws_paths is preserved and never deleted from Chroma.
+    orphan_frame_source = str(isolated_storage["storage_dir"] / "extracted_frames" / "ws_1" / "slot2" / "orphan_frame_001.jpg")
 
     monkeypatch.setattr(ingestion_router, "verify_conversation_owner", AsyncMock(return_value=True))
     monkeypatch.setattr(ingestion_router, "delete_document_chunks", AsyncMock(return_value=3))
     monkeypatch.setattr(
         ingestion_router,
         "get_document_paths_for_file",
-        AsyncMock(return_value=[str(orphan_file), shared_source]),
+        AsyncMock(return_value=[str(orphan_file), orphan_frame_source]),
     )
     monkeypatch.setattr(
         ingestion_router,
         "get_document_paths_for_workspace",
-        AsyncMock(return_value=[shared_source]),
+        AsyncMock(return_value=[orphan_frame_source]),
     )
     monkeypatch.setattr(ingestion_router, "is_storage_path_referenced_by_other_workspace", AsyncMock(return_value=False))
 
