@@ -11,13 +11,30 @@ from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_fi
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 logger = logging.getLogger(__name__)
 
+from urllib.parse import quote, urlparse
+
+
 def parse_github_repo(url: str) -> tuple[str, str]:
-    """Parses owner and repo name from GitHub URL."""
-    match = re.search(r'github\.com/([a-zA-Z0-9_\-\.]+)/([a-zA-Z0-9_\-\.]+)', url)
-    if not match:
+    """Parses owner and repo name strictly from github.com URLs."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
         raise HTTPException(status_code=400, detail="Invalid GitHub URL. Format: https://github.com/owner/repository")
-    owner = match.group(1)
-    repo = match.group(2).rstrip('/').removesuffix('.git')
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() not in ("http", "https") or host not in ("github.com", "www.github.com"):
+        raise HTTPException(status_code=400, detail="Invalid GitHub URL. Format: https://github.com/owner/repository")
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if len(parts) < 2:
+        raise HTTPException(status_code=400, detail="Invalid GitHub URL. Format: https://github.com/owner/repository")
+    owner = parts[0]
+    repo = parts[1].removesuffix(".git")
+    if (
+        owner in (".", "..")
+        or repo in (".", "..", "")
+        or not re.fullmatch(r"[a-zA-Z0-9_\-\.]+", owner)
+        or not re.fullmatch(r"[a-zA-Z0-9_\-\.]+", repo)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid GitHub URL. Format: https://github.com/owner/repository")
     return owner, repo
 
 async def extract_github_repo_docs(url: str, workspace_id: int | None = None) -> tuple[str, str]:
@@ -91,15 +108,22 @@ async def extract_github_repo_docs(url: str, workspace_id: int | None = None) ->
         except Exception:
             pass
 
-        # 4. Fetch additional doc files
+        # 4. Fetch additional doc files with bounded streaming read
         extra_docs = []
         for doc_path in doc_files_to_fetch:
             try:
-                raw_doc_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{default_branch}/{doc_path}"
-                raw_resp = await client.get(raw_doc_url, headers=headers)
-                if raw_resp.status_code == 200:
-                    text_snippet = raw_resp.text[:10000] # Cap per document to 10k chars
-                    extra_docs.append(f"### Documentation: `{doc_path}`\n\n{text_snippet}\n")
+                quoted_branch = quote(default_branch, safe="")
+                quoted_path = quote(doc_path, safe="/")
+                raw_doc_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{quoted_branch}/{quoted_path}"
+                async with client.stream("GET", raw_doc_url, headers=headers) as raw_resp:
+                    if raw_resp.status_code == 200:
+                        buf = bytearray()
+                        async for chunk in raw_resp.aiter_bytes():
+                            buf.extend(chunk)
+                            if len(buf) >= 20000:
+                                break
+                        text_snippet = buf.decode("utf-8", errors="replace")[:10000]
+                        extra_docs.append(f"### Documentation: `{doc_path}`\n\n{text_snippet}\n")
             except Exception:
                 pass
 

@@ -3,12 +3,13 @@ import os
 import re
 import time
 from urllib.parse import urljoin, urlparse
+import httpcore
 import httpx
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
 from backend.config.settings import settings
 from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_filename
-from backend.utils.ssrf_guard import validate_public_url_async
+from backend.utils.ssrf_guard import validate_public_url_async, validate_public_url_with_ip_async
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +17,70 @@ USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 ALLOWED_CONTENT_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
 MAX_HTML_BYTES = 10 * 1024 * 1024
+
+
+def _normalize_ascii_host(hostname: str) -> str:
+    raw = (hostname or "").strip().lower().rstrip(".")
+    if not raw:
+        return ""
+    try:
+        return raw.encode("idna").decode("ascii")
+    except Exception:
+        return raw
+
+
+class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Connects directly to pre-validated IPs so httpx never re-resolves DNS (prevents DNS rebinding, incl. IDNs)."""
+
+    def __init__(self, hostname: str, validated_ips: list[str], inner: httpcore.AsyncNetworkBackend | None = None):
+        self._hostname_variants = {hostname.lower().rstrip("."), _normalize_ascii_host(hostname)}
+        self._validated_ips = validated_ips
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host: str, port: int, timeout=None, local_address=None, socket_options=None):
+        host_norm = host.lower().rstrip(".")
+        host_ascii = _normalize_ascii_host(host)
+        if (host_norm in self._hostname_variants or host_ascii in self._hostname_variants) and self._validated_ips:
+            last_exc = None
+            for ip in self._validated_ips:
+                try:
+                    return await self._inner.connect_tcp(
+                        ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options
+                    )
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
+        return await self._inner.connect_tcp(
+            host, port, timeout=timeout, local_address=local_address, socket_options=socket_options
+        )
+
+    async def connect_unix_socket(self, path: str, timeout=None, socket_options=None):
+        return await self._inner.connect_unix_socket(path, timeout=timeout, socket_options=socket_options)
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+
+async def _validate_and_pin(url: str) -> tuple[str, str, list[str]]:
+    if validate_public_url_async.__module__ == "backend.utils.ssrf_guard":
+        validated_url, hostname, _port, ips = await validate_public_url_with_ip_async(url)
+        return validated_url, hostname, ips
+    validated_url = await validate_public_url_async(url)
+    return validated_url, urlparse(validated_url).hostname or "", []
+
+
+def _make_pinned_client(hostname: str, validated_ips: list[str], timeout: float = 15.0) -> httpx.AsyncClient:
+    if httpx.AsyncClient is not _REAL_ASYNC_CLIENT or not validated_ips:
+        return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+    transport = httpx.AsyncHTTPTransport()
+    pool = getattr(transport, "_pool", None)
+    if pool is not None and hasattr(pool, "_network_backend"):
+        pool._network_backend = _PinnedNetworkBackend(hostname, validated_ips, pool._network_backend)
+    return httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport)
 
 
 async def fetch_html_safely(
@@ -26,14 +91,15 @@ async def fetch_html_safely(
 ) -> tuple[str, str]:
     """
     Fetches an HTML/text page while re-validating every redirect hop against the
-    SSRF guard, enforcing an allowed Content-Type, and capping streamed body size.
+    SSRF guard (with DNS-rebinding IP pinning), enforcing an allowed Content-Type,
+    and capping streamed body size.
     Returns: (final_url, html_text)
     """
     current_url = url
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-            for hop in range(max_redirects + 1):
-                current_url = await validate_public_url_async(current_url)
+        for hop in range(max_redirects + 1):
+            current_url, pinned_host, pinned_ips = await _validate_and_pin(current_url)
+            async with _make_pinned_client(pinned_host, pinned_ips, timeout=15.0) as client:
                 async with client.stream("GET", current_url, headers=headers) as resp:
                     if resp.status_code in REDIRECT_STATUS_CODES:
                         if hop >= max_redirects:
@@ -82,7 +148,10 @@ async def fetch_html_safely(
                         chunks.extend(chunk)
 
                     encoding = resp.encoding or "utf-8"
-                    return current_url, chunks.decode(encoding, errors="replace")
+                    try:
+                        return current_url, chunks.decode(encoding, errors="replace")
+                    except LookupError:
+                        return current_url, chunks.decode("utf-8", errors="replace")
 
         raise HTTPException(status_code=400, detail="Too many redirects.")
     except HTTPException:

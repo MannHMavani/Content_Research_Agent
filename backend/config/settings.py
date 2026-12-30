@@ -66,6 +66,9 @@ class Settings:
     LOCAL_DB_DIR = os.path.join(STORAGE_DIR, "local_db")
 
     LLM_MODEL: str = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
+    FALLBACK_LLM_MODEL: str = os.getenv("FALLBACK_LLM_MODEL", "openai/gpt-oss-20b")
+    TITLE_LLM_MODEL: str = os.getenv("TITLE_LLM_MODEL", "openai/gpt-oss-20b")
+    GEMINI_VISION_MODELS: list[str]
     RETRIEVAL_STRATEGY: str = "vectorless"
     POSTGRES_URL: str = os.getenv("DB_URL", "postgresql+asyncpg://localhost:5432/content_agent")
 
@@ -89,6 +92,13 @@ class Settings:
             os.getenv("COOKIE_SECURE"),
             default=self.WORKOS_REDIRECT_URI.lower().startswith("https://"),
         )
+        raw_gemini_models = os.getenv("GEMINI_VISION_MODELS", "")
+        parsed_gemini_models = [m.strip() for m in raw_gemini_models.split(",") if m.strip()]
+        self.GEMINI_VISION_MODELS = parsed_gemini_models or [
+            "gemini-3.7-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3.6-flash",
+        ]
 
     def init_dirs(self):
         """

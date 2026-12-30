@@ -1,5 +1,6 @@
+import asyncio
 import logging
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from backend.config.settings import settings
 from workos import WorkOSClient
@@ -7,6 +8,7 @@ import jwt
 import secrets
 from datetime import datetime, timedelta, timezone
 from backend.database.database import get_or_create_user, get_user_workspace
+from backend.utils.dependencies import get_current_user, parse_workspace_id
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +67,12 @@ async def login():
     return response
 
 @router.get("/callback")
-async def callback(request: Request, code: str, state: str | None = None):
+async def callback(
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+):
     """
     Exchanges the code for a WorkOS profile, generates a JWT, and sets an HttpOnly cookie.
     Validates the OAuth state parameter against the short-lived HttpOnly oauth_state cookie.
@@ -94,9 +101,27 @@ async def callback(request: Request, code: str, state: str | None = None):
         )
         return error_response
 
+    if error or not code:
+        error_response = JSONResponse(
+            status_code=400,
+            content={
+                "status": 400,
+                "message": "Authentication was cancelled or missing authorization code.",
+                "error": {},
+            },
+        )
+        error_response.delete_cookie(
+            "oauth_state",
+            httponly=True,
+            samesite="lax",
+            secure=settings.COOKIE_SECURE,
+        )
+        return error_response
+
     try:
-        # Exchange the authorization code for a user profile using the new SDK
-        auth_response = workos_client.user_management.authenticate_with_code(
+        # Exchange the authorization code for a user profile off the event loop
+        auth_response = await asyncio.to_thread(
+            workos_client.user_management.authenticate_with_code,
             code=code,
         )
         workos_user = auth_response.user
@@ -113,6 +138,9 @@ async def callback(request: Request, code: str, state: str | None = None):
             last_name=workos_user.last_name
         )
         workspace = await get_user_workspace(db_user.id)
+        if not workspace:
+            logger.error("User %s has no workspace after get_or_create_user", db_user.id)
+            raise HTTPException(status_code=500, detail="Workspace initialization failed.")
 
         # Create JWT token for our session
         user_data = {
@@ -121,7 +149,7 @@ async def callback(request: Request, code: str, state: str | None = None):
             "email": db_user.email,
             "first_name": db_user.first_name,
             "last_name": db_user.last_name,
-            "workspace_id": workspace.id if workspace else None,
+            "workspace_id": workspace.id,
             "workos_session_id": session_id,  # Stored to allow proper session revocation
         }
         token = create_jwt_token(user_data)
@@ -164,45 +192,33 @@ async def callback(request: Request, code: str, state: str | None = None):
         return error_response
 
 @router.get("/me")
-async def get_me(request: Request):
+async def get_me(current_user: dict = Depends(get_current_user)):
     """
-    Returns the currently authenticated user based on the HttpOnly cookie.
+    Returns the currently authenticated user from cookie or Authorization Bearer header.
     """
-    token = request.cookies.get("session_token")
-    if not token:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
     try:
-        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=["HS256"])
-        # Return user info without the internal session ID
-        return {k: v for k, v in payload.items() if k != "workos_session_id"}
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Token has expired")
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+        parse_workspace_id(current_user)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Workspace identity could not be established.")
+    # Return user info without the internal session ID
+    return {k: v for k, v in current_user.items() if k != "workos_session_id"}
 
-@router.get("/logout")
-async def logout(request: Request):
-    """
-    Revokes the WorkOS session server-side, clears the local session cookie,
-    and clears the local session cookie.
-    Revokes the session on WorkOS server-side so the next login forces fresh authentication.
-    Uses GET so the browser can navigate directly without CORS issues.
-    """
-    # Try to revoke the WorkOS session server-side
+
+async def _perform_logout(request: Request):
+    # Try to revoke the WorkOS session server-side off the event loop
     token = request.cookies.get("session_token")
     if token:
         try:
             payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=["HS256"])
             session_id = payload.get("workos_session_id")
             if session_id:
-                # Revoke the session on WorkOS - this ensures the next login shows a fresh screen
-                workos_client.user_management.revoke_session(session_id=session_id)
+                await asyncio.to_thread(
+                    workos_client.user_management.revoke_session,
+                    session_id=session_id,
+                )
         except Exception:
             pass  # Always clear the local cookie even if revocation fails
 
-    # Clear the local session cookie and redirect to home
-    # WorkOS will detect the revoked session and show fresh login next time
     response = RedirectResponse(url="/", status_code=303)
     response.delete_cookie(
         "session_token",
@@ -211,3 +227,21 @@ async def logout(request: Request):
         samesite="lax",
     )
     return response
+
+
+@router.post("/logout")
+async def logout_post(request: Request):
+    """Revokes the WorkOS session server-side and clears the local session cookie."""
+    return await _perform_logout(request)
+
+
+@router.get("/logout")
+async def logout(request: Request):
+    """
+    Revokes the WorkOS session server-side and clears the local session cookie.
+    Rejects cross-site GET requests (Sec-Fetch-Site: cross-site) to prevent logout CSRF.
+    """
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(status_code=403, detail="Cross-site logout request rejected.")
+    return await _perform_logout(request)

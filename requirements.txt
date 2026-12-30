@@ -66,7 +66,7 @@ langchain-ollama==1.0.1
 langchain-text-splitters==1.1.0
 langchain==1.2.8
 langdetect==1.0.9
-langgraph-checkpoint==4.0.0
+langgraph-checkpoint==4.4.2
 langgraph-prebuilt==1.0.7
 langgraph-sdk==0.3.3
 langgraph==1.0.7
@@ -181,7 +181,6 @@ zstandard==0.25.0
 alembic
 asyncpg
 psycopg2-binary
-google-generativeai>=0.8.6
 google-genai>=2.18.1
-ocrmac>=1.0.1
+ocrmac>=1.0.1; sys_platform == "darwin"
 

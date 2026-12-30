@@ -1,53 +1,15 @@
 import os
-import base64
+import logging
 import warnings
 from PIL import Image
 from dotenv import load_dotenv
-from langchain_groq import ChatGroq
-from langchain_core.messages import HumanMessage
+from backend.config.settings import settings
 
 warnings.filterwarnings('ignore')
 load_dotenv()
 
-# Global cache for the ChatGroq model instance
-_vision_llm = None
+logger = logging.getLogger(__name__)
 
-def get_vision_llm():
-    global _vision_llm
-    if _vision_llm is None:
-        api_key = os.getenv("GROQ_API_KEY")
-        _vision_llm = ChatGroq(
-            model=os.getenv("VISION_MODEL", "llama-3.2-90b-vision-preview"),
-            temperature=0.1,
-            max_retries=1,
-            timeout=8,
-            api_key=api_key
-        )
-    return _vision_llm
-
-def get_captioner():
-    """
-    Dummy/fallback function for legacy compatibility.
-    Returns a callable that mimics the transformers pipeline using Groq Vision API.
-    """
-    class GroqCaptioner:
-        def __call__(self, img, text=""):
-            # Temporary save PIL image to caption it
-            import tempfile
-            temp_dir = tempfile.gettempdir()
-            temp_path = os.path.join(temp_dir, "temp_video_frame.jpg")
-            img.save(temp_path, format="JPEG")
-            try:
-                caption = caption_image_with_vision(temp_path)
-                return [{"generated_text": caption}]
-            except Exception as e:
-                print(f"Error in GroqCaptioner: {e}")
-                return [{"generated_text": "Visual scene description unavailable"}]
-            finally:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-                    
-    return GroqCaptioner()
 
 def caption_image_with_gemini(image_path: str) -> str:
     """
@@ -67,7 +29,7 @@ def caption_image_with_gemini(image_path: str) -> str:
 
     client = genai.Client(api_key=gemini_key)
     # Active tested vision models with independent quotas
-    models_to_try = ["gemini-3.7-flash", "gemini-2.5-flash-lite", "gemini-3.6-flash"]
+    models_to_try = settings.GEMINI_VISION_MODELS
     last_err = None
 
     for model_name in models_to_try:
@@ -142,15 +104,14 @@ def process_image_file(file_path: str) -> list:
         
     filename = os.path.basename(file_path)
     
-    # 1. Extract metadata
+    # 1. Extract metadata and fail fast on corrupt / non-image files
     try:
         with Image.open(file_path) as img:
             width, height = img.size
             img_format = img.format
             mode = img.mode
     except Exception as e:
-        print(f"Error reading image metadata for {filename}: {e}")
-        width, height, img_format, mode = 0, 0, "Unknown", "RGB"
+        raise ValueError(f"Invalid or corrupted image file '{filename}': {e}") from e
         
     file_size_kb = round(os.path.getsize(file_path) / 1024, 2)
     

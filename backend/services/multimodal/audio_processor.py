@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 MAX_WHISPER_BYTES = 25 * 1024 * 1024
 SEGMENT_SECONDS = 600
+FFMPEG_TIMEOUT_SECONDS = 300
 GROQ_TRANSCRIPTIONS_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 
@@ -72,8 +74,8 @@ def _chunks_from_whisper_result(
     segments = result_json.get("segments", [])
 
     if not segments:
-        full_text = result_json.get("text", "")
-        if full_text.strip():
+        full_text = str(result_json.get("text") or "").strip()
+        if full_text:
             timestamp_str = format_timestamp(time_offset)
             header = (
                 f"Audio Transcription ({filename}) at [{timestamp_str}]:\n{full_text}"
@@ -97,7 +99,7 @@ def _chunks_from_whisper_result(
     current_start_seconds = None
 
     for seg in segments:
-        text = seg.get("text", "").strip()
+        text = str(seg.get("text") or "").strip()
         if not text:
             continue
 
@@ -210,7 +212,13 @@ def process_audio_file(file_path: str) -> list:
             segment_pattern,
         ]
         try:
-            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=FFMPEG_TIMEOUT_SECONDS,
+            )
         except subprocess.CalledProcessError as exc:
             stderr_snippet = (exc.stderr or "").strip()[-300:]
             logger.error(
@@ -254,7 +262,12 @@ def process_audio_file(file_path: str) -> list:
                 )
             )
             raw_duration = result_json.get("duration")
-            if isinstance(raw_duration, (int, float)) and not isinstance(raw_duration, bool):
+            if (
+                isinstance(raw_duration, (int, float))
+                and not isinstance(raw_duration, bool)
+                and math.isfinite(raw_duration)
+                and raw_duration > 0
+            ):
                 time_offset += float(raw_duration)
             else:
                 time_offset += float(SEGMENT_SECONDS)

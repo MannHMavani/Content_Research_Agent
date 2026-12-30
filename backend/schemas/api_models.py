@@ -1,5 +1,6 @@
 from typing import Any, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
 
 class PasteRequest(BaseModel):
     """
@@ -16,6 +17,7 @@ class PasteRequest(BaseModel):
     filename: str = "pasted_content"
     conversation_id: Optional[int] = None
 
+
 class StandardResponse(BaseModel):
     """
     Standardized API response model for both success and error payloads.
@@ -31,6 +33,11 @@ class StandardResponse(BaseModel):
     data: Optional[Any] = None
     error: Optional[Any] = None
 
+
+MAX_CHAT_MESSAGE_CHARS = 16_000
+VALID_CHAT_MODES = {"chat", "qa", "summarize", "compare", "extract", "insight", "deep_research"}
+
+
 class ChatRequest(BaseModel):
     """
     Input schema for the chat and research tool endpoints.
@@ -44,19 +51,66 @@ class ChatRequest(BaseModel):
     conversation_id: Optional[int] = None
     mode: Optional[str] = None
 
+    @field_validator("message")
+    @classmethod
+    def _validate_message(cls, v: str) -> str:
+        stripped = (v or "").strip()
+        if not stripped:
+            raise ValueError("Message cannot be empty or whitespace.")
+        if len(stripped) > MAX_CHAT_MESSAGE_CHARS:
+            raise ValueError(f"Message must be {MAX_CHAT_MESSAGE_CHARS} characters or fewer.")
+        return stripped
+
+    @field_validator("mode")
+    @classmethod
+    def _validate_mode(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        normalized = v.strip().lower()
+        if not normalized:
+            return None
+        if normalized not in VALID_CHAT_MODES:
+            raise ValueError(f"Unsupported mode '{v}'.")
+        return normalized
+
+
 class CreateConversationRequest(BaseModel):
     title: str = "New Chat"
 
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str) -> str:
+        stripped = (v or "").strip()
+        if not stripped:
+            return "New Chat"
+        if len(stripped) > 200:
+            raise ValueError("Conversation title must be 200 characters or fewer.")
+        return stripped
+
+
 class RenameConversationRequest(BaseModel):
     title: str
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str) -> str:
+        stripped = (v or "").strip()
+        if not stripped:
+            raise ValueError("Conversation title cannot be empty.")
+        if len(stripped) > 200:
+            raise ValueError("Conversation title must be 200 characters or fewer.")
+        return stripped
+
 
 class UrlIngestRequest(BaseModel):
     url: str
     conversation_id: Optional[int] = None
 
+
 class YouTubeIngestRequest(BaseModel):
     url: str
     conversation_id: Optional[int] = None
+
 
 class GitHubIngestRequest(BaseModel):
     url: str
