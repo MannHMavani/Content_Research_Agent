@@ -3,21 +3,19 @@ import re
 import json
 import asyncio
 import logging
-from typing import Literal, List, Dict, Any
+from typing import List
 from urllib.parse import quote
 from tavily import TavilyClient
-from langgraph.graph import StateGraph, END
 from langchain_core.callbacks.manager import adispatch_custom_event
 from backend.config.settings import settings
 from backend.models.state import AgentState
 from backend.database.retriever import get_retriever
 from backend.agent.tools import (
-    summarizer_chain, qa_chain, comparator_chain, 
+    summarizer_chain, qa_chain, comparator_chain,
     extractor_chain, insight_chain, deep_research_chain
 )
 from backend.services.llm import get_llm
 from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import JsonOutputParser
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +231,7 @@ async def router_node(state: AgentState):
         state (AgentState): The current state of the agent, containing the user's question.
 
     Returns:
-        dict: A dictionary containing the 'generation' key with the predicted tool category 
+        dict: A dictionary containing the 'generation' key with the predicted tool category
               (e.g., 'deep_research', 'summarize', 'compare', 'extract', 'insight', or 'qa').
     """
     forced_mode = state.get("forced_mode")
@@ -250,7 +248,7 @@ async def router_node(state: AgentState):
 
     raw_question = state["question"]
     q_lower = raw_question.lower().strip()
-    
+
     # 1. Zero-latency instant heuristic matching (0ms) using word boundaries
     if re.search(r"\b(?:deep research|deep dive|investigate in depth|comprehensive analysis|multi-hop|thorough investigation|autonomous research)\b", q_lower):
         logger.debug("Routing (instant heuristic): deep_research")
@@ -294,7 +292,7 @@ Query: {question}
         decision = parse_llm_json(response)
         category = decision.get("category", "qa")
         print(f"Routed to: {category}")
-    except Exception as e:
+    except Exception:
         category = "qa"
         print(f"Routing fallback: {category}")
 
@@ -336,17 +334,17 @@ async def retrieve_node(state: AgentState):
         dict: A dictionary with the 'documents' key containing formatted visual/text/audio context.
     """
     retriever = get_retriever(
-        conversation_id=state.get("conversation_id"), 
+        conversation_id=state.get("conversation_id"),
         workspace_id=state.get("workspace_id")
     )
     docs = await retriever.ainvoke(state["question"])
     formatted_docs = []
-    
+
     for d in docs:
         source_path = d.metadata.get("source", "Unknown Document")
         filename = source_path.split("/")[-1] if "/" in source_path else source_path
         media_type = d.metadata.get("media_type", "text")
-        
+
         # Multimodal formatting for LLM prompt context injection
         if media_type == "image":
             image_url = _derive_storage_url(source_path, filename, d.metadata)
@@ -364,7 +362,7 @@ async def retrieve_node(state: AgentState):
         else:
             page_num = d.metadata.get("page", "?")
             entry = f"Source: {filename} (Page {page_num})\nContent: {d.page_content}"
-            
+
         formatted_docs.append(entry)
 
     return {"documents": formatted_docs}
@@ -385,7 +383,7 @@ async def run_tool(state: AgentState, chain, name: str):
     docs = state.get("documents", [])
     context = budget_and_deduplicate_evidence(docs, max_chars=7500)
     question = state.get("question", "")
-    
+
     # Format bounded chat history
     chat_history_str = _format_bounded_chat_history(state.get("messages", []), max_messages=8, max_chars=2400)
 
@@ -502,7 +500,7 @@ async def web_search_node(state: AgentState):
     if not tavily_key:
         print("TAVILY_API_KEY not found in environment. Skipping web search.")
         return {}
-        
+
     print(f"Executing Web Search for: {question}")
     try:
         def _search():
@@ -511,14 +509,14 @@ async def web_search_node(state: AgentState):
 
         response = await asyncio.to_thread(_search)
         results = response.get("results", [])
-        
+
         web_docs = []
         for r in results:
             title = r.get("title", "Web Page")
             url = r.get("url", "")
             content = r.get("content", "")
             web_docs.append(f"Source URL: {url} (Title: {title})\nContent: {content}")
-            
+
         current_docs = list(state.get("documents", []))
         current_docs.extend(web_docs)
         print(f"Web search completed. Added {len(web_docs)} external search chunks.")
@@ -678,7 +676,7 @@ async def parallel_investigator_node(state: AgentState):
                 seen_content.add(doc)
                 current_docs.append(doc)
                 new_chunks_count += 1
-        
+
         collected_evidence.append({
             "sub_question": q_text,
             "local_sources_count": len(loc_docs),
@@ -834,7 +832,7 @@ async def deep_synthesizer_node(state: AgentState):
             "sub_questions": sub_qs_str,
             "chat_history": chat_history_str
         })
-        
+
         await safe_dispatch_step(
             "synthesize",
             "Research Briefing Complete",

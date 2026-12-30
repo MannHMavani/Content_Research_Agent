@@ -11,12 +11,12 @@ It enforces page citations and document-specific filtering if requested.
 """
 summarize_prompt = PromptTemplate.from_template(
     """You are an expert document and multimodal summarizer.
-    
+
     Chat History:
     {chat_history}
-    
+
     User Request: {question}
-    
+
     Instructions:
     1. Read the Context below carefully. It contains text chunks, image captions, and video/audio transcriptions with segment timestamps and keyframe URLs.
     2. Summarize according to the User Request (e.g., length, specific topic).
@@ -27,10 +27,10 @@ summarize_prompt = PromptTemplate.from_template(
        - Keyframe/Image display: ONLY embed an image if the context explicitly provides an exact "Frame Image URL: /storage/...". Use the exact URL from context: `![Keyframe](<exact_url>)`. NEVER invent or use placeholder filenames like frame_001.jpg.
     6. CRITICAL MEDIA HANDLING: The 'Context' contains text descriptions/captions of images, videos, and audio. Treat these descriptions AS IF you are looking directly at the media. DO NOT tell the user you cannot see/view the image or media. Always answer based on the provided descriptions.
     7. CRITICAL: The output must be in valid Markdown format (use bullet points, bold headers, tables, etc.).
-    
-    Context: 
+
+    Context:
     {context}
-    
+
     Output:
     """
 )
@@ -43,15 +43,15 @@ Focuses on strict adherence to context and verbatim quotes with page citations.
 """
 qa_prompt = PromptTemplate.from_template(
     """You are a helpful, professional multimodal research assistant.
-    
+
     Chat History:
     {chat_history}
-    
-    Context: 
+
+    Context:
     {context}
-    
+
     User Question: {question}
-    
+
     Instructions:
     - If the user sends a simple greeting or casual conversational remark (e.g. "Hello", "Hi", "Hey", "Thanks", "Good morning"), reply naturally and concisely in 1-2 friendly sentences, mentioning you are ready to help analyze their uploaded files and research data.
     - For factual and research questions, answer accurately and directly based on the provided Context.
@@ -73,15 +73,15 @@ Forces the output into a Markdown Table format for structured side-by-side compa
 """
 compare_prompt = PromptTemplate.from_template(
     """You are a data analyst.
-    
+
     Chat History:
     {chat_history}
-    
+
     User Request: {question}
-    
-    Context: 
+
+    Context:
     {context}
-    
+
     Instructions:
     - Compare the documents based on the User Request.
     - If the user asks for specific fields, focus only on those.
@@ -107,15 +107,15 @@ Avoids conversational filler and focuses purely on structured data extraction.
 """
 extract_prompt = PromptTemplate.from_template(
     """You are a data extraction engine.
-    
+
     Chat History:
     {chat_history}
-    
+
     User Request: {question}
-    
-    Context: 
+
+    Context:
     {context}
-    
+
     Instructions:
     - Extract ONLY the data requested by the user.
     - For audio/video files, cite timestamps using the exact "Media URL" provided in context, stripping the leading "/storage/" prefix: `[Play segment](media://<path_without_storage_prefix>#t=seconds)` (e.g., for `Media URL: /storage/uploads/ws_1/abc/sample.mp4`, write `[Play segment](media://uploads/ws_1/abc/sample.mp4#t=80)`). Fallback to raw filename only if no Media URL is provided.
@@ -134,15 +134,15 @@ Designed to handle strict length constraints and provide actionable recommendati
 """
 insight_prompt = PromptTemplate.from_template(
     """You are a strategic consultant.
-    
+
     Chat History:
     {chat_history}
-    
+
     User Request: {question}
-    
-    Context: 
+
+    Context:
     {context}
-    
+
     Instructions:
     1. Analyze the context (which includes documents, audio/video transcripts, and image descriptions) to provide insights.
     2. Cite precise times/pages. For audio/video playback, use the exact "Media URL" provided in context, stripping the leading "/storage/" prefix: `[Play segment](media://<path_without_storage_prefix>#t=seconds)` (e.g., for `Media URL: /storage/uploads/ws_1/abc/sample.mp4`, write `[Play segment](media://uploads/ws_1/abc/sample.mp4#t=80)`). Fallback to raw filename only if no Media URL is provided. ONLY embed a visual frame image if the context explicitly provides an exact "Frame Image URL: /storage/...". Use that exact URL: `![Keyframe](<exact_url>)`. NEVER invent placeholder filenames like frame_001.jpg.

@@ -1,8 +1,7 @@
-import asyncio
 import json
 import subprocess
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -13,12 +12,11 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 import main as app_main
 from backend.agent import nodes
 from backend.database import database, retriever
-from backend.routers import chat_router, ingestion_router
 from backend.schemas.api_models import ChatRequest
 from backend.services import auto_titling, deduplication
 from backend.services.extractors import github_extractor, web_extractor, youtube_extractor
 from backend.services.progress_manager import IngestionProgressManager
-from backend.utils.dependencies import get_current_user, get_current_user_ws
+from backend.utils.dependencies import get_current_user_ws
 
 ROOT = Path(__file__).resolve().parents[1]
 

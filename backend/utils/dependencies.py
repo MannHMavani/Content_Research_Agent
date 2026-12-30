@@ -39,7 +39,7 @@ def get_current_user(request: Request):
 
     if not token:
         raise HTTPException(status_code=401, detail="Authentication required")
-    
+
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=["HS256"])
         return payload
@@ -58,7 +58,7 @@ def get_current_user_ws(websocket: WebSocket):
             code=status.WS_1008_POLICY_VIOLATION,
             reason="Authentication required",
         )
-    
+
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=["HS256"])
         return payload

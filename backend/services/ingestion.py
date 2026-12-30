@@ -7,6 +7,8 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores.utils import filter_complex_metadata
 from backend.database.database import add_documents, add_triplets, delete_documents_by_ids
 from backend.config.settings import settings
+from backend.services.progress_manager import progress_manager
+from backend.services.deduplication import compute_file_sha256
 from backend.utils.file_paths import (
     get_workspace_frames_dir,
     get_workspace_upload_dir,
@@ -18,15 +20,22 @@ logger = logging.getLogger(__name__)
 def get_loader_for_file(file_path: str):
     ext = os.path.splitext(file_path)[1].lower()
     from langchain_community.document_loaders import (
-        PyPDFLoader, Docx2txtLoader, TextLoader, UnstructuredExcelLoader, UnstructuredPowerPointLoader, UnstructuredMarkdownLoader, CSVLoader
+        PyPDFLoader, Docx2txtLoader, TextLoader, UnstructuredExcelLoader, UnstructuredPowerPointLoader, CSVLoader
     )
-    if ext == ".pdf": return PyPDFLoader(file_path)
-    elif ext == ".docx": return Docx2txtLoader(file_path)
-    elif ext in [".txt", ".md"]: return TextLoader(file_path, encoding="utf-8")
-    elif ext == ".csv": return CSVLoader(file_path)
-    elif ext in [".xlsx", ".xls"]: return UnstructuredExcelLoader(file_path, mode="elements")
-    elif ext == ".pptx": return UnstructuredPowerPointLoader(file_path, mode="elements")
-    else: raise ValueError(f"Unsupported file type: {ext}")
+    if ext == ".pdf":
+        return PyPDFLoader(file_path)
+    elif ext == ".docx":
+        return Docx2txtLoader(file_path)
+    elif ext in [".txt", ".md"]:
+        return TextLoader(file_path, encoding="utf-8")
+    elif ext == ".csv":
+        return CSVLoader(file_path)
+    elif ext in [".xlsx", ".xls"]:
+        return UnstructuredExcelLoader(file_path, mode="elements")
+    elif ext == ".pptx":
+        return UnstructuredPowerPointLoader(file_path, mode="elements")
+    else:
+        raise ValueError(f"Unsupported file type: {ext}")
 
 async def async_extract_triplets_from_text(text: str) -> list:
     from backend.services.llm import get_llm
@@ -50,10 +59,10 @@ Text: {text}
         # Limit token count to prevent rate limits
         response = await chain.ainvoke({"text": text[:500]})
         response_text = getattr(response, "content", str(response))
-        
+
         # 1. Strip reasoning / thinking tags if present
         response_text = re.sub(r'<think>.*?</think>', '', response_text, flags=re.DOTALL).strip()
-        
+
         # 2. Extract JSON code block if wrapped in markdown
         json_match = re.search(r'```(?:json)?\s*(\[.*?\]|\{.*?\})\s*```', response_text, re.DOTALL)
         if json_match:
@@ -76,7 +85,7 @@ Text: {text}
                 data = []
 
         results = data if isinstance(data, list) else [data]
-        
+
         triplets = []
         for item in results:
             if isinstance(item, dict):
@@ -115,7 +124,7 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
     import tempfile
     import concurrent.futures
     import uuid
-    
+
     doc_chunks = []
     doc = None
     extracted_image_tasks = []
@@ -123,14 +132,14 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
         doc = fitz.open(file_path)
         filename = os.path.basename(file_path)
         temp_dir = tempfile.gettempdir()
-        
+
         seen_xrefs = set()
         image_count = 0
-        
+
         for page_num in range(len(doc)):
             page = doc[page_num]
             image_list = page.get_images(full=True)
-            
+
             for img_idx, img_info in enumerate(image_list):
                 xref = img_info[0]
                 # Avoid processing the same image object (e.g. repeated logo/header) multiple times
@@ -147,18 +156,18 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
 
                 image_bytes = base_image["image"]
                 image_ext = base_image["ext"]
-                
+
                 # Use a unique UUID to prevent file name collisions and worker deletion race conditions
                 unique_suffix = uuid.uuid4().hex[:8]
                 temp_image_path = os.path.join(temp_dir, f"extracted_pdf_img_{unique_suffix}_{xref}.{image_ext}")
                 with open(temp_image_path, "wb") as f:
                     f.write(image_bytes)
-                
+
                 extracted_image_tasks.append((page_num + 1, xref, temp_image_path))
                 image_count += 1
                 if image_count >= 8:  # Process up to 8 primary images for fast ingestion
                     break
-            
+
             if image_count >= 8:
                 break
 
@@ -195,7 +204,7 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(extracted_image_tasks))) as executor:
                 results = list(executor.map(process_pdf_image, extracted_image_tasks))
                 doc_chunks = [doc for doc in results if doc is not None]
-                
+
     except Exception as e:
         logger.warning("Failed to extract images from PDF %s: %s", file_path, e)
     finally:
@@ -211,11 +220,8 @@ def extract_and_caption_pdf_images(file_path: str) -> list:
                     os.remove(img_path)
                 except OSError:
                     pass
-        
-    return doc_chunks
 
-from backend.services.progress_manager import progress_manager
-from backend.services.deduplication import compute_file_sha256
+    return doc_chunks
 
 async def process_document(
     file_path: str,
@@ -228,41 +234,41 @@ async def process_document(
     filename = os.path.basename(file_path)
     file_hash = await asyncio.to_thread(compute_file_sha256, file_path) if os.path.exists(file_path) else None
     from langchain_core.documents import Document
-    
+
     if task_id:
         await progress_manager.publish(
-            task_id, 
-            stage="EXTRACTING", 
-            progress=20, 
-            message=f"Extracting content from {filename}...", 
+            task_id,
+            stage="EXTRACTING",
+            progress=20,
+            message=f"Extracting content from {filename}...",
             status="PROCESSING"
         )
-    
+
     # 1. Multimodal File Ingestion Routing
     if ext in [".jpg", ".jpeg", ".png", ".webp"]:
         from backend.services.multimodal.image_processor import process_image_file
         chunks = await asyncio.to_thread(process_image_file, file_path)
         splits = [Document(page_content=c["content"], metadata=c["metadata"]) for c in chunks]
         print(f"Processed image {file_path} into {len(splits)} chunks")
-        
+
     elif ext in [".mp3", ".wav", ".m4a"]:
         from backend.services.multimodal.audio_processor import process_audio_file
         chunks = await asyncio.to_thread(process_audio_file, file_path)
         splits = [Document(page_content=c["content"], metadata=c["metadata"]) for c in chunks]
         print(f"Processed audio {file_path} into {len(splits)} chunks")
-        
+
     elif ext in [".mp4", ".mov", ".mkv"]:
         from backend.services.multimodal.video_processor import process_video_file
         chunks = await asyncio.to_thread(process_video_file, file_path, workspace_id=workspace_id)
         splits = [Document(page_content=c["content"], metadata=c["metadata"]) for c in chunks]
         print(f"Processed video {file_path} into {len(splits)} chunks")
-        
+
     else:
         # 2. Standard Text Ingestion Pipeline
         loader = get_loader_for_file(file_path)
         docs = await asyncio.to_thread(loader.load)
         print(f"Loaded {len(docs)} documents of type {type(docs)}")
-        
+
         documents = filter_complex_metadata(docs)
         text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
         splits = text_splitter.split_documents(documents)
@@ -274,10 +280,10 @@ async def process_document(
                 print("Running PDF image extraction pass...")
                 if task_id:
                     await progress_manager.publish(
-                        task_id, 
-                        stage="EXTRACTING", 
-                        progress=35, 
-                        message="Processing PDF diagrams and visual elements...", 
+                        task_id,
+                        stage="EXTRACTING",
+                        progress=35,
+                        message="Processing PDF diagrams and visual elements...",
                         status="PROCESSING"
                     )
                 visual_splits = await asyncio.to_thread(extract_and_caption_pdf_images, file_path)
@@ -286,13 +292,13 @@ async def process_document(
                     splits.extend(visual_splits)
             except Exception as e:
                 print(f"Error extracting visual chunks from PDF: {e}")
-    
+
     if task_id:
         await progress_manager.publish(
-            task_id, 
-            stage="CHUNKING", 
-            progress=45, 
-            message=f"Created {len(splits)} semantic chunks", 
+            task_id,
+            stage="CHUNKING",
+            progress=45,
+            message=f"Created {len(splits)} semantic chunks",
             status="PROCESSING",
             chunk_count=len(splits)
         )
@@ -311,22 +317,22 @@ async def process_document(
     # 3. Store in Postgres
     if task_id:
         await progress_manager.publish(
-            task_id, 
-            stage="STORING_DOCS", 
-            progress=60, 
-            message=f"Indexing {len(splits)} chunks in full-text search", 
+            task_id,
+            stage="STORING_DOCS",
+            progress=60,
+            message=f"Indexing {len(splits)} chunks in full-text search",
             status="PROCESSING"
         )
     inserted_ids = await add_documents(splits, workspace_id, conversation_id=conversation_id)
     print(f"Added {len(splits)} chunks to local Postgres documents table")
-    
+
     # 4. Store in Chroma Vector Store
     if task_id:
         await progress_manager.publish(
-            task_id, 
-            stage="VECTORIZING", 
-            progress=80, 
-            message="Generating vector embeddings in ChromaDB...", 
+            task_id,
+            stage="VECTORIZING",
+            progress=80,
+            message="Generating vector embeddings in ChromaDB...",
             status="PROCESSING"
         )
     try:
@@ -354,15 +360,15 @@ async def process_document(
             except OSError:
                 pass
         raise
-        
+
     # 5. Extract and Store Knowledge Graph triplets (GraphRAG)
     if conversation_id is not None:
         if task_id:
             await progress_manager.publish(
-                task_id, 
-                stage="GRAPH_RAG", 
-                progress=92, 
-                message="Extracting Knowledge Graph relationships...", 
+                task_id,
+                stage="GRAPH_RAG",
+                progress=92,
+                message="Extracting Knowledge Graph relationships...",
                 status="PROCESSING"
             )
         print("Extracting knowledge graph triplets in parallel...")
@@ -378,7 +384,7 @@ async def process_document(
                     await add_triplets(triplets, conversation_id, chunk_id)
 
         await asyncio.gather(*(process_triplets_for_chunk(i, s) for i, s in enumerate(target_splits)))
-        print(f"Graph extraction completed.")
+        print("Graph extraction completed.")
 
     return len(splits)
 
@@ -504,10 +510,10 @@ async def process_document_background(
     try:
         await update_document_task_status(task_id, status="PROCESSING")
         await progress_manager.publish(
-            task_id, 
-            stage="QUEUED", 
-            progress=5, 
-            message="Task started in background worker...", 
+            task_id,
+            stage="QUEUED",
+            progress=5,
+            message="Task started in background worker...",
             status="PROCESSING"
         )
         num_chunks = await process_document(
@@ -519,10 +525,10 @@ async def process_document_background(
         )
         await update_document_task_status(task_id, status="COMPLETED", chunks_processed=num_chunks)
         await progress_manager.publish(
-            task_id, 
-            stage="COMPLETED", 
-            progress=100, 
-            message=f"Successfully indexed {num_chunks} chunks", 
+            task_id,
+            stage="COMPLETED",
+            progress=100,
+            message=f"Successfully indexed {num_chunks} chunks",
             status="COMPLETED",
             chunks_processed=num_chunks
         )

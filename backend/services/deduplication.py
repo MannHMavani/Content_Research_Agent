@@ -1,6 +1,4 @@
-import os
 import hashlib
-import re
 import urllib.parse
 from typing import Tuple
 

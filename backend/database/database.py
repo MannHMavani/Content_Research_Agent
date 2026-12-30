@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import re
 import os
@@ -7,9 +6,9 @@ from urllib.parse import unquote
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
-from sqlalchemy import select, insert, update, delete, func, text, or_, exists, not_
+from sqlalchemy import select, update, delete, func, text, or_, exists, not_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased
 
 from backend.config.settings import settings
 from backend.database.models import (
@@ -499,13 +498,13 @@ async def search_knowledge_graph(query: str, conversation_id: int = None, worksp
     tokens = re.findall(r'\b\w{3,}\b', query.lower())
     if not tokens:
         return []
-    
+
     async with AsyncSessionLocal() as session:
         conditions = []
         for token in tokens:
             conditions.append(KnowledgeGraph.subject.ilike(f"%{token}%"))
             conditions.append(KnowledgeGraph.object_.ilike(f"%{token}%"))
-        
+
         stmt = (
             select(KnowledgeGraph)
             .join(Conversation, KnowledgeGraph.conversation_id == Conversation.id)
@@ -523,7 +522,7 @@ async def search_knowledge_graph(query: str, conversation_id: int = None, worksp
                     KnowledgeGraph.chunk_id.in_(linked_chunks),
                 )
             )
-        
+
         stmt = stmt.distinct().limit(limit)
         result = await session.execute(stmt)
         rows = result.scalars().all()
@@ -656,7 +655,7 @@ async def delete_all_documents(workspace_id: int):
         conv_ids = res.scalars().all()
         if conv_ids:
             await session.execute(delete(KnowledgeGraph).where(KnowledgeGraph.conversation_id.in_(conv_ids)))
-        
+
         await session.execute(delete(Document).where(Document.workspace_id == workspace_id))
         await session.execute(delete(DocumentTask).where(DocumentTask.workspace_id == workspace_id))
         await session.commit()
@@ -1085,9 +1084,9 @@ async def workspace_owns_storage_file(
     return False
 
 async def check_content_duplicate(
-    workspace_id: int, 
-    content_hash: str = None, 
-    canonical_url: str = None, 
+    workspace_id: int,
+    content_hash: str = None,
+    canonical_url: str = None,
     filename: str = None,
     conversation_id: int = None
 ) -> dict | None:

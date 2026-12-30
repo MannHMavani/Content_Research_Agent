@@ -239,7 +239,7 @@ async def extract_web_article(url: str, workspace_id: int | None = None) -> tupl
         title = soup.title.string.strip()
     elif soup.find("h1"):
         title = soup.find("h1").get_text(strip=True)
-    
+
     if not title:
         title = f"Web Article from {domain}"
 
@@ -267,7 +267,7 @@ async def extract_web_article(url: str, workspace_id: int | None = None) -> tupl
 
     # 4. Convert Elements to Clean Markdown
     markdown_lines = []
-    
+
     # Title & Frontmatter
     markdown_lines.append(f"# {title}\n")
     markdown_lines.append(f"> **Source URL**: [{final_url}]({final_url})")

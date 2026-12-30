@@ -20,7 +20,7 @@ from backend.utils.file_paths import (
     sanitize_filename,
 )
 from backend.utils.responses import success_response
-from backend.services.ingestion import process_document, process_document_background, reset_database
+from backend.services.ingestion import process_document_background, reset_database
 from backend.services.progress_manager import progress_manager
 from backend.services.deduplication import compute_bytes_sha256, compute_file_sha256, compute_url_sha256, compute_text_sha256
 from backend.services.extractors.web_extractor import extract_web_article
@@ -401,7 +401,7 @@ async def paste_content(
 
         with open(file_path, "wb") as f:
             f.write(raw_bytes)
-            
+
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
             process_document_background,
@@ -683,7 +683,7 @@ async def get_task_status(task_id: int, current_user: dict = Depends(get_current
     task = await get_document_task(task_id, workspace_id=workspace_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    
+
     return success_response(
         message=f"Task is {task['status']}",
         data=task
