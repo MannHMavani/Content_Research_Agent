@@ -51,27 +51,27 @@ class IngestionProgressManager:
             except Exception as e:
                 logger.debug(f"Failed to deliver progress event to subscriber for task {task_id}: {e}")
 
-        # Prune stale completed tasks inline under the lock (bounded, no orphaned tasks)
+        # Prune stale tasks inline under the lock (bounded, no orphaned tasks)
         if len(self._latest_states) > 100:
             now = time.time()
             async with self._lock:
                 stale_keys = [
                     tid for tid, state in self._latest_states.items()
-                    if now - state.get("timestamp", 0) > 900
-                    and state.get("status") in ("COMPLETED", "FAILED")
+                    if (
+                        (state.get("status") in ("COMPLETED", "FAILED") and now - state.get("timestamp", 0) > 900)
+                        or (now - state.get("timestamp", 0) > 3600)
+                    )
                 ]
                 for tid in stale_keys:
                     del self._latest_states[tid]
-                # Hard cap memory if >500 terminal entries accumulate inside TTL
                 if len(self._latest_states) > 500:
-                    completed_sorted = sorted(
+                    sorted_by_ts = sorted(
                         (
                             (state.get("timestamp", 0), tid)
                             for tid, state in self._latest_states.items()
-                            if state.get("status") in ("COMPLETED", "FAILED")
                         )
                     )
-                    for _, tid in completed_sorted[: len(self._latest_states) - 500]:
+                    for _, tid in sorted_by_ts[: len(self._latest_states) - 500]:
                         del self._latest_states[tid]
 
     async def subscribe(self, task_id: int) -> AsyncGenerator[Dict[str, Any], None]:
@@ -87,16 +87,15 @@ class IngestionProgressManager:
             self._subscribers[task_id].add(queue)
             initial_state = self._latest_states.get(task_id)
 
-        # Send latest known state immediately if available
-        if initial_state:
-            yield initial_state
-            if initial_state.get("status") in ("COMPLETED", "FAILED"):
-                await self._unsubscribe(task_id, queue)
-                return
-
         max_idle_heartbeats = 24  # ~6 minutes max idle stream before clean close
         idle_heartbeats = 0
         try:
+            # Send latest known state immediately if available (inside try/finally so disconnect unsubscribes)
+            if initial_state:
+                yield initial_state
+                if initial_state.get("status") in ("COMPLETED", "FAILED"):
+                    return
+
             while True:
                 try:
                     # 15s timeout yields heartbeat to keep SSE connection alive through proxies
@@ -127,17 +126,6 @@ class IngestionProgressManager:
         """Returns the most recent progress event for a task if cached."""
         async with self._lock:
             return self._latest_states.get(task_id)
-
-    async def _prune_stale_tasks(self) -> None:
-        """Prunes cached task states older than 15 minutes."""
-        now = time.time()
-        async with self._lock:
-            stale_keys = [
-                tid for tid, state in self._latest_states.items()
-                if now - state.get("timestamp", 0) > 900
-            ]
-            for tid in stale_keys:
-                del self._latest_states[tid]
 
 # Global singleton instance
 progress_manager = IngestionProgressManager()

@@ -12,25 +12,45 @@ from backend.database.database import (
 )
 from backend.database.vector_db import search_vector_store
 
+def _rrf_doc_key(doc: Document) -> tuple:
+    meta = doc.metadata or {}
+    return (
+        meta.get("source", ""),
+        meta.get("page", ""),
+        meta.get("start_seconds", ""),
+        doc.page_content,
+    )
+
+
 def reciprocal_rank_fusion(results_vector: List[Document], results_keyword: List[Document], k: int = 60, top_n: int = 5) -> List[Document]:
     """
     Applies Reciprocal Rank Fusion (RRF) on two retrieved lists of Documents.
+    Deduplicates within each list and keys by source/page/timestamp/content so distinct
+    identical short chunks do not collapse and duplicate hits do not double-count.
     """
     fused_scores = {}
     doc_map = {}
-    
+
+    seen_vec = set()
     for rank, doc in enumerate(results_vector):
-        content = doc.page_content
-        doc_map[content] = doc
-        fused_scores[content] = fused_scores.get(content, 0) + 1.0 / (k + rank + 1)
-        
+        key = _rrf_doc_key(doc)
+        if key in seen_vec:
+            continue
+        seen_vec.add(key)
+        doc_map.setdefault(key, doc)
+        fused_scores[key] = fused_scores.get(key, 0.0) + 1.0 / (k + rank + 1)
+
+    seen_kw = set()
     for rank, doc in enumerate(results_keyword):
-        content = doc.page_content
-        doc_map[content] = doc
-        fused_scores[content] = fused_scores.get(content, 0) + 1.0 / (k + rank + 1)
-        
-    sorted_contents = sorted(fused_scores.keys(), key=lambda x: fused_scores[x], reverse=True)
-    return [doc_map[content] for content in sorted_contents[:top_n]]
+        key = _rrf_doc_key(doc)
+        if key in seen_kw:
+            continue
+        seen_kw.add(key)
+        doc_map.setdefault(key, doc)
+        fused_scores[key] = fused_scores.get(key, 0.0) + 1.0 / (k + rank + 1)
+
+    sorted_keys = sorted(fused_scores.keys(), key=lambda x: fused_scores[x], reverse=True)
+    return [doc_map[key] for key in sorted_keys[:top_n]]
 
 class HybridRetriever(BaseRetriever):
     """

@@ -17,7 +17,10 @@ def extract_youtube_video_id(url: str) -> str:
     if re.fullmatch(r'[0-9A-Za-z_-]{11}', raw):
         return raw
 
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid YouTube URL. Please provide a valid YouTube watch, shorts, or share link.")
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
 
@@ -125,48 +128,41 @@ def _fetch_youtube_captions_sync(video_id: str) -> str | None:
 
 
 def _download_and_transcribe_youtube_audio_sync(video_id: str) -> str | None:
-    """Blocking helper that downloads YouTube audio via yt-dlp and transcribes it via Whisper."""
-    temp_dir = tempfile.gettempdir()
-    temp_audio_template = os.path.join(temp_dir, f"yt_audio_{video_id}_%(id)s.%(ext)s")
-    downloaded_audio_path = None
+    """Blocking helper that downloads YouTube audio via yt-dlp in an isolated temp dir and transcribes via Whisper."""
+    with tempfile.TemporaryDirectory(prefix=f"yt_{video_id}_") as temp_dir:
+        temp_audio_template = os.path.join(temp_dir, "audio_%(id)s.%(ext)s")
+        downloaded_audio_path = None
+        try:
+            import yt_dlp
+            ydl_opts = {
+                'format': 'm4a/bestaudio/best',
+                'outtmpl': temp_audio_template,
+                'max_filesize': 25 * 1024 * 1024,  # Max 25 MB
+                'socket_timeout': 30,
+                'quiet': True,
+                'no_warnings': True,
+                'noplaylist': True
+            }
 
-    try:
-        import yt_dlp
-        ydl_opts = {
-            'format': 'm4a/bestaudio/best',
-            'outtmpl': temp_audio_template,
-            'max_filesize': 25 * 1024 * 1024,  # Max 25 MB
-            'socket_timeout': 30,
-            'quiet': True,
-            'no_warnings': True,
-            'noplaylist': True
-        }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+                downloaded_audio_path = ydl.prepare_filename(info)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
-            downloaded_audio_path = ydl.prepare_filename(info)
-
-        if downloaded_audio_path and os.path.exists(downloaded_audio_path):
-            from backend.services.multimodal.audio_processor import process_audio_file
-            audio_chunks = process_audio_file(downloaded_audio_path)
-            if audio_chunks:
-                return "\n\n".join(c["content"] for c in audio_chunks)
-        return None
-    except Exception as e:
-        print(f"Audio fallback failed for {video_id}: {e}")
-        return None
-    finally:
-        import glob
-        for p in glob.glob(os.path.join(temp_dir, f"yt_audio_{glob.escape(video_id)}_*")):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        if downloaded_audio_path and os.path.exists(downloaded_audio_path):
-            try:
-                os.remove(downloaded_audio_path)
-            except OSError:
-                pass
+            if downloaded_audio_path and os.path.exists(downloaded_audio_path):
+                from backend.services.multimodal.audio_processor import process_audio_file
+                audio_chunks = process_audio_file(downloaded_audio_path)
+                if audio_chunks:
+                    return "\n\n".join(c["content"] for c in audio_chunks)
+            return None
+        except Exception as e:
+            print(f"Audio fallback failed for {video_id}: {e}")
+            return None
+        finally:
+            if downloaded_audio_path and os.path.exists(downloaded_audio_path):
+                try:
+                    os.remove(downloaded_audio_path)
+                except OSError:
+                    pass
 
 
 async def extract_youtube_transcript(url: str, workspace_id: int | None = None) -> tuple[str, str]:

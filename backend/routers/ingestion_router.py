@@ -15,6 +15,7 @@ from backend.schemas.api_models import (
 )
 from backend.utils.file_paths import (
     allocate_workspace_upload_path,
+    get_workspace_frames_dir,
     get_workspace_upload_dir,
     sanitize_filename,
 )
@@ -66,26 +67,63 @@ router = APIRouter(
 )
 
 
-# In-flight ingestion dedup guard (prevents concurrent TOCTOU double-indexing)
-_inflight_ingest_keys: set[tuple[int, str]] = set()
+# In-flight ingestion dedup guard: maps (workspace_id, key) -> set of extra conversation_ids waiting to be linked
+_inflight_ingest_keys: dict[tuple[int, str], set[int]] = {}
 _inflight_lock = asyncio.Lock()
 
 
-async def _try_acquire_inflight(workspace_id: int, key: str | None) -> bool:
+async def _try_acquire_inflight(
+    workspace_id: int,
+    key: str | None,
+    conversation_id: Optional[int] = None,
+) -> bool:
     if not key:
         return True
     async with _inflight_lock:
         token = (workspace_id, key)
         if token in _inflight_ingest_keys:
+            if conversation_id is not None and conversation_id > 0:
+                _inflight_ingest_keys[token].add(conversation_id)
             return False
-        _inflight_ingest_keys.add(token)
+        _inflight_ingest_keys[token] = set()
         return True
+
+
+async def _release_and_link_inflight(
+    workspace_id: int,
+    keys: tuple[str | None, ...],
+    *,
+    content_hash: str | None = None,
+    canonical_url: str | None = None,
+    filename: str | None = None,
+) -> None:
+    waiters: set[int] = set()
+    async with _inflight_lock:
+        for key in keys:
+            if not key:
+                continue
+            waiters.update(_inflight_ingest_keys.pop((workspace_id, key), set()))
+    for target_conv_id in sorted(waiters):
+        try:
+            await link_document_to_conversation(
+                workspace_id=workspace_id,
+                content_hash=content_hash,
+                canonical_url=canonical_url,
+                filename=filename,
+                target_conversation_id=target_conv_id,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to link concurrent duplicate into conversation %s (workspace %s)",
+                target_conv_id,
+                workspace_id,
+            )
 
 
 def _release_inflight(workspace_id: int, key: str | None) -> None:
     if not key:
         return
-    _inflight_ingest_keys.discard((workspace_id, key))
+    _inflight_ingest_keys.pop((workspace_id, key), None)
 
 
 def _cleanup_uploaded_file(file_path: str, workspace_id: int) -> None:
@@ -95,18 +133,20 @@ def _cleanup_uploaded_file(file_path: str, workspace_id: int) -> None:
             os.remove(file_path)
         except OSError:
             logger.exception("Failed to clean up uploaded file")
-    real_ws_dir = os.path.realpath(get_workspace_upload_dir(workspace_id))
     slot_dir = os.path.realpath(os.path.dirname(file_path))
-    try:
-        if (
-            os.path.commonpath([real_ws_dir, slot_dir]) == real_ws_dir
-            and slot_dir != real_ws_dir
-            and os.path.isdir(slot_dir)
-            and not os.listdir(slot_dir)
-        ):
-            os.rmdir(slot_dir)
-    except (ValueError, OSError):
-        pass
+    for ws_root in (get_workspace_upload_dir(workspace_id), get_workspace_frames_dir(workspace_id)):
+        real_ws_dir = os.path.realpath(ws_root)
+        try:
+            if (
+                os.path.commonpath([real_ws_dir, slot_dir]) == real_ws_dir
+                and slot_dir != real_ws_dir
+                and os.path.isdir(slot_dir)
+                and not os.listdir(slot_dir)
+            ):
+                os.rmdir(slot_dir)
+                break
+        except (ValueError, OSError):
+            pass
 
 
 async def _link_duplicate_if_needed(
@@ -239,14 +279,15 @@ async def upload_file(
                 }
             )
 
-        if not await _try_acquire_inflight(workspace_id, file_hash):
+        if not await _try_acquire_inflight(workspace_id, file_hash, conversation_id=conversation_id):
             _cleanup_uploaded_file(file_path, workspace_id)
             return success_response(
-                message=f"'{safe_filename}' is already being indexed in this workspace.",
+                message=f"'{safe_filename}' is already being indexed in this workspace and will be linked automatically when ready.",
                 data={
                     "already_indexed": True,
                     "filename": safe_filename,
-                    "status": "PROCESSING"
+                    "status": "PROCESSING",
+                    "linked_when_ready": conversation_id is not None,
                 }
             )
         inflight_key = file_hash
@@ -258,7 +299,9 @@ async def upload_file(
             file_path,
             workspace_id,
             conversation_id,
-            on_complete=lambda _k=file_hash: _release_inflight(workspace_id, _k),
+            on_complete=lambda _k=file_hash, _fn=safe_filename: _release_and_link_inflight(
+                workspace_id, (_k,), content_hash=_k, filename=_fn
+            ),
         )
         inflight_key = None  # ownership transferred to background task
         logger.info("File upload accepted", extra={"filename": safe_filename, "workspace_id": workspace_id})
@@ -275,12 +318,14 @@ async def upload_file(
             _release_inflight(workspace_id, inflight_key)
         _cleanup_uploaded_file(file_path, workspace_id)
         raise
-    except Exception:
+    except BaseException as exc:
         if inflight_key:
             _release_inflight(workspace_id, inflight_key)
         _cleanup_uploaded_file(file_path, workspace_id)
-        logger.exception("Failed to enqueue upload task for %s", safe_filename)
-        raise HTTPException(status_code=500, detail="Failed to enqueue file for processing.")
+        if isinstance(exc, Exception):
+            logger.exception("Failed to enqueue upload task for %s", safe_filename)
+            raise HTTPException(status_code=500, detail="Failed to enqueue file for processing.")
+        raise
 
 @router.post("/paste", response_model=StandardResponse)
 async def paste_content(
@@ -333,24 +378,27 @@ async def paste_content(
             }
         )
 
-    if not await _try_acquire_inflight(workspace_id, text_hash):
+    # Lock on raw UTF-8 content_hash (matches upload_file's file_hash so paste + .txt upload coordinate!)
+    if not await _try_acquire_inflight(workspace_id, content_hash, conversation_id=request.conversation_id):
         return success_response(
-            message="Pasted content is already being indexed in this workspace.",
+            message="Pasted content is already being indexed in this workspace and will be linked automatically when ready.",
             data={
                 "already_indexed": True,
                 "filename": sanitize_filename(request.filename, fallback="pasted_content"),
-                "status": "PROCESSING"
+                "status": "PROCESSING",
+                "linked_when_ready": request.conversation_id is not None,
             }
         )
 
-    timestamp = int(time.time())
-    base_name = sanitize_filename(request.filename, fallback="pasted_content")
-    stem, ext = os.path.splitext(base_name)
-    if ext.lower() in {".txt", ".md"}:
-        base_name = stem or "pasted_content"
-    clean_filename, file_path = allocate_workspace_upload_path(workspace_id, f"{base_name}_{timestamp}.txt")
-
+    file_path: str | None = None
     try:
+        timestamp = int(time.time())
+        base_name = sanitize_filename(request.filename, fallback="pasted_content")
+        stem, ext = os.path.splitext(base_name)
+        if ext.lower() in {".txt", ".md"}:
+            base_name = stem or "pasted_content"
+        clean_filename, file_path = allocate_workspace_upload_path(workspace_id, f"{base_name}_{timestamp}.txt")
+
         with open(file_path, "wb") as f:
             f.write(raw_bytes)
             
@@ -362,7 +410,9 @@ async def paste_content(
             workspace_id,
             request.conversation_id,
             extra_metadata={"text_hash": text_hash},
-            on_complete=lambda: _release_inflight(workspace_id, text_hash),
+            on_complete=lambda _k=content_hash, _fn=clean_filename: _release_and_link_inflight(
+                workspace_id, (_k,), content_hash=_k, filename=_fn
+            ),
         )
         return success_response(
             message="Pasted content accepted and processing in background",
@@ -372,11 +422,14 @@ async def paste_content(
                 "status": "PENDING"
             }
         )
-    except Exception:
-        _release_inflight(workspace_id, text_hash)
-        _cleanup_uploaded_file(file_path, workspace_id)
-        logger.exception("Failed to enqueue pasted content for workspace %s", workspace_id)
-        raise HTTPException(status_code=500, detail="Failed to enqueue pasted content for processing.")
+    except BaseException as exc:
+        _release_inflight(workspace_id, content_hash)
+        if file_path:
+            _cleanup_uploaded_file(file_path, workspace_id)
+        if isinstance(exc, Exception):
+            logger.exception("Failed to enqueue pasted content for workspace %s", workspace_id)
+            raise HTTPException(status_code=500, detail="Failed to enqueue pasted content for processing.")
+        raise
 
 @router.post("/url", response_model=StandardResponse)
 async def ingest_url(
@@ -416,19 +469,15 @@ async def ingest_url(
             }
         )
 
-    if not await _try_acquire_inflight(workspace_id, url_hash):
+    if not await _try_acquire_inflight(workspace_id, url_hash, conversation_id=request.conversation_id):
         return success_response(
-            message="Web article is already being indexed in this workspace.",
-            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING"},
+            message="Web article is already being indexed in this workspace and will be linked automatically when ready.",
+            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING", "linked_when_ready": request.conversation_id is not None},
         )
 
+    file_path: str | None = None
     try:
         clean_filename, file_path = await extract_web_article(request.url, workspace_id=workspace_id)
-    except Exception:
-        _release_inflight(workspace_id, url_hash)
-        raise
-
-    try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
             process_document_background,
@@ -437,7 +486,9 @@ async def ingest_url(
             workspace_id,
             request.conversation_id,
             extra_metadata={"canonical_url": canonical_url, "url_hash": url_hash},
-            on_complete=lambda _k=url_hash: _release_inflight(workspace_id, _k),
+            on_complete=lambda _k=url_hash, _u=canonical_url, _fn=clean_filename: _release_and_link_inflight(
+                workspace_id, (_k,), content_hash=_k, canonical_url=_u, filename=_fn
+            ),
         )
         return success_response(
             message="Web article scraped and queued for indexing",
@@ -447,11 +498,19 @@ async def ingest_url(
                 "status": "PENDING"
             }
         )
-    except Exception:
+    except HTTPException:
         _release_inflight(workspace_id, url_hash)
-        _cleanup_uploaded_file(file_path, workspace_id)
-        logger.exception("Failed to enqueue web article %s", clean_filename)
-        raise HTTPException(status_code=500, detail="Failed to enqueue web article for processing.")
+        if file_path:
+            _cleanup_uploaded_file(file_path, workspace_id)
+        raise
+    except BaseException as exc:
+        _release_inflight(workspace_id, url_hash)
+        if file_path:
+            _cleanup_uploaded_file(file_path, workspace_id)
+        if isinstance(exc, Exception):
+            logger.exception("Failed to enqueue web article")
+            raise HTTPException(status_code=500, detail="Failed to enqueue web article for processing.")
+        raise
 
 @router.post("/youtube", response_model=StandardResponse)
 async def ingest_youtube(
@@ -491,19 +550,15 @@ async def ingest_youtube(
             }
         )
 
-    if not await _try_acquire_inflight(workspace_id, url_hash):
+    if not await _try_acquire_inflight(workspace_id, url_hash, conversation_id=request.conversation_id):
         return success_response(
-            message="YouTube transcript is already being indexed in this workspace.",
-            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING"},
+            message="YouTube transcript is already being indexed in this workspace and will be linked automatically when ready.",
+            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING", "linked_when_ready": request.conversation_id is not None},
         )
 
+    file_path: str | None = None
     try:
         clean_filename, file_path = await extract_youtube_transcript(request.url, workspace_id=workspace_id)
-    except Exception:
-        _release_inflight(workspace_id, url_hash)
-        raise
-
-    try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
             process_document_background,
@@ -512,7 +567,9 @@ async def ingest_youtube(
             workspace_id,
             request.conversation_id,
             extra_metadata={"canonical_url": canonical_url, "url_hash": url_hash},
-            on_complete=lambda _k=url_hash: _release_inflight(workspace_id, _k),
+            on_complete=lambda _k=url_hash, _u=canonical_url, _fn=clean_filename: _release_and_link_inflight(
+                workspace_id, (_k,), content_hash=_k, canonical_url=_u, filename=_fn
+            ),
         )
         return success_response(
             message="YouTube transcript extracted and queued for indexing",
@@ -522,11 +579,19 @@ async def ingest_youtube(
                 "status": "PENDING"
             }
         )
-    except Exception:
+    except HTTPException:
         _release_inflight(workspace_id, url_hash)
-        _cleanup_uploaded_file(file_path, workspace_id)
-        logger.exception("Failed to enqueue YouTube transcript %s", clean_filename)
-        raise HTTPException(status_code=500, detail="Failed to enqueue YouTube transcript for processing.")
+        if file_path:
+            _cleanup_uploaded_file(file_path, workspace_id)
+        raise
+    except BaseException as exc:
+        _release_inflight(workspace_id, url_hash)
+        if file_path:
+            _cleanup_uploaded_file(file_path, workspace_id)
+        if isinstance(exc, Exception):
+            logger.exception("Failed to enqueue YouTube transcript")
+            raise HTTPException(status_code=500, detail="Failed to enqueue YouTube transcript for processing.")
+        raise
 
 @router.post("/github", response_model=StandardResponse)
 async def ingest_github(
@@ -566,19 +631,15 @@ async def ingest_github(
             }
         )
 
-    if not await _try_acquire_inflight(workspace_id, url_hash):
+    if not await _try_acquire_inflight(workspace_id, url_hash, conversation_id=request.conversation_id):
         return success_response(
-            message="GitHub repository is already being indexed in this workspace.",
-            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING"},
+            message="GitHub repository is already being indexed in this workspace and will be linked automatically when ready.",
+            data={"already_indexed": True, "filename": canonical_url, "status": "PROCESSING", "linked_when_ready": request.conversation_id is not None},
         )
 
+    file_path: str | None = None
     try:
         clean_filename, file_path = await extract_github_repo_docs(request.url, workspace_id=workspace_id)
-    except Exception:
-        _release_inflight(workspace_id, url_hash)
-        raise
-
-    try:
         task_id = await create_document_task(workspace_id, clean_filename, conversation_id=request.conversation_id)
         background_tasks.add_task(
             process_document_background,
@@ -587,7 +648,9 @@ async def ingest_github(
             workspace_id,
             request.conversation_id,
             extra_metadata={"canonical_url": canonical_url, "url_hash": url_hash},
-            on_complete=lambda _k=url_hash: _release_inflight(workspace_id, _k),
+            on_complete=lambda _k=url_hash, _u=canonical_url, _fn=clean_filename: _release_and_link_inflight(
+                workspace_id, (_k,), content_hash=_k, canonical_url=_u, filename=_fn
+            ),
         )
         return success_response(
             message="GitHub repository documentation queued for indexing",
@@ -597,11 +660,19 @@ async def ingest_github(
                 "status": "PENDING"
             }
         )
-    except Exception:
+    except HTTPException:
         _release_inflight(workspace_id, url_hash)
-        _cleanup_uploaded_file(file_path, workspace_id)
-        logger.exception("Failed to enqueue GitHub repository %s", clean_filename)
-        raise HTTPException(status_code=500, detail="Failed to enqueue GitHub repository for processing.")
+        if file_path:
+            _cleanup_uploaded_file(file_path, workspace_id)
+        raise
+    except BaseException as exc:
+        _release_inflight(workspace_id, url_hash)
+        if file_path:
+            _cleanup_uploaded_file(file_path, workspace_id)
+        if isinstance(exc, Exception):
+            logger.exception("Failed to enqueue GitHub repository")
+            raise HTTPException(status_code=500, detail="Failed to enqueue GitHub repository for processing.")
+        raise
 
 @router.get("/status/{task_id}", response_model=StandardResponse)
 async def get_task_status(task_id: int, current_user: dict = Depends(get_current_user)):
@@ -721,10 +792,13 @@ async def delete_file(filename: str, conversation_id: Optional[int] = None, curr
         if "extracted_frames" not in p.replace("\\", "/").split("/")
     }
     if len(distinct_upload_sources) > 1:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Multiple distinct files share the name '{filename}'. Please specify a conversation or delete individually.",
+        detail = (
+            f"Multiple distinct files share the name '{filename}' in this conversation. "
+            "Use conversation reset or delete by unique slot."
+            if conversation_id is not None
+            else f"Multiple distinct files share the name '{filename}'. Please specify a conversation_id."
         )
+        raise HTTPException(status_code=409, detail=detail)
 
     # 2. When deleting across the whole workspace (conversation_id is None), every matching
     #    non-frame source is guaranteed orphaned — delete Chroma vectors BEFORE Postgres rows

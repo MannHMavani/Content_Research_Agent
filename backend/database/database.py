@@ -55,12 +55,18 @@ async def get_or_create_user(workos_id: str, email: str, first_name: str, last_n
                 return user
             except IntegrityError:
                 await session.rollback()
-                result = await session.execute(select(User).where(User.workos_id == workos_id))
-                user = result.scalar_one_or_none()
+                result = await session.execute(
+                    select(User).where(or_(User.workos_id == workos_id, User.email == email))
+                )
+                user = result.scalars().first()
                 if not user:
                     raise
 
-        # Repair existing user if a prior partial commit left them without a workspace
+        # Repair existing user if a prior partial commit left them without a workspace (with advisory lock)
+        try:
+            await session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": int(user.id) + 9_000_000})
+        except Exception:
+            pass
         ws_res = await session.execute(
             select(Workspace.id).where(Workspace.owner_id == user.id).limit(1)
         )
@@ -91,7 +97,17 @@ async def get_conversations(workspace_id: int) -> list:
         convs = result.scalars().all()
         return [{"id": c.id, "title": c.title, "workspace_id": c.workspace_id, "created_at": c.created_at, "updated_at": c.updated_at} for c in convs]
 
+_PG_INT32_MAX = 2_147_483_647
+
+
 async def get_conversation(conversation_id: int) -> dict | None:
+    if (
+        isinstance(conversation_id, bool)
+        or not isinstance(conversation_id, int)
+        or conversation_id <= 0
+        or conversation_id > _PG_INT32_MAX
+    ):
+        return None
     async with AsyncSessionLocal() as session:
         result = await session.execute(select(Conversation).where(Conversation.id == conversation_id))
         conv = result.scalar_one_or_none()
@@ -127,6 +143,7 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
 
         doc_ids_to_unlink = []
         doc_ids_to_delete = []
+        kg_reassign_by_target: dict[int, list[int]] = {}
         files_to_check = set()
         sources_to_check = set()
 
@@ -137,9 +154,13 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
                 if conversation_id not in doc_links:
                     continue
                 doc_ids_to_unlink.append(doc.id)
-                if doc_links - {conversation_id}:
+                remaining_links = doc_links - {conversation_id}
+                if remaining_links:
+                    # Preserve KG triplets for this shared document by reassigning ownership
+                    target_conv_id = min(remaining_links)
+                    kg_reassign_by_target.setdefault(target_conv_id, []).append(doc.id)
                     continue
-            elif meta.get("conversation_id") != conversation_id:
+            elif _coerce_conversation_id(meta.get("conversation_id")) != conversation_id:
                 continue
 
             doc_ids_to_delete.append(doc.id)
@@ -151,11 +172,11 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
                 if isinstance(val, str) and val:
                     files_to_check.add(val)
 
-        # 2. Check if files and Chroma sources are used by other conversations in this workspace
+        # 2. Check if files and Chroma sources are used by other conversations (exact path match, no basename collision)
         if files_to_check or sources_to_check:
             doc_ids_to_delete_set = set(doc_ids_to_delete)
             other_docs = [d for d in docs if d.id not in doc_ids_to_delete_set]
-            other_sources = set()
+            other_exact_files = set()
             other_exact_sources = set()
             for od in other_docs:
                 m = od.metadata_json or {}
@@ -165,17 +186,24 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
                 for key in ("source", "frame_path"):
                     s = m.get(key, "")
                     if isinstance(s, str) and s:
-                        other_sources.add(s)
-                        other_sources.add(os.path.basename(s))
+                        other_exact_files.add(s)
 
             for file_target in files_to_check:
-                file_name = os.path.basename(file_target)
-                if file_target not in other_sources and file_name not in other_sources:
+                if file_target not in other_exact_files:
                     files_to_delete.append(file_target)
 
             orphaned_sources = sorted(s for s in sources_to_check if s not in other_exact_sources)
 
-        # 3. Unlink join rows and delete orphaned Document records & their linked Knowledge Graph triplets
+        # 3. Reassign shared-doc KG triplets BEFORE deleting conversation (prevents ON DELETE CASCADE wipe)
+        for target_conv_id, shared_chunk_ids in kg_reassign_by_target.items():
+            await session.execute(
+                update(KnowledgeGraph)
+                .where(
+                    KnowledgeGraph.conversation_id == conversation_id,
+                    KnowledgeGraph.chunk_id.in_(shared_chunk_ids),
+                )
+                .values(conversation_id=target_conv_id)
+            )
         if doc_ids_to_unlink:
             await session.execute(
                 delete(ConversationDocument).where(
@@ -187,7 +215,7 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
             await session.execute(delete(KnowledgeGraph).where(KnowledgeGraph.chunk_id.in_(doc_ids_to_delete)))
             await session.execute(delete(Document).where(Document.id.in_(doc_ids_to_delete)))
 
-        # 4. Delete the conversation itself (cascades to messages & conversation knowledge graph)
+        # 4. Delete the conversation itself (cascades to messages & unshared conversation knowledge graph)
         await session.execute(
             delete(Conversation).where(Conversation.id == conversation_id, Conversation.workspace_id == workspace_id)
         )
@@ -207,15 +235,19 @@ async def delete_conversation(conversation_id: int, workspace_id: int):
         try:
             os.remove(resolved_path)
             if is_scoped:
-                real_ws_dir = os.path.realpath(get_workspace_upload_dir(workspace_id))
-                slot_dir = os.path.realpath(os.path.dirname(resolved_path))
-                if (
-                    os.path.commonpath([real_ws_dir, slot_dir]) == real_ws_dir
-                    and slot_dir != real_ws_dir
-                    and os.path.isdir(slot_dir)
-                    and not os.listdir(slot_dir)
-                ):
-                    os.rmdir(slot_dir)
+                for ws_root in (get_workspace_upload_dir(workspace_id), get_workspace_frames_dir(workspace_id)):
+                    real_ws_dir = os.path.realpath(ws_root)
+                    slot_dir = os.path.realpath(os.path.dirname(resolved_path))
+                    if (
+                        os.path.commonpath([real_ws_dir, slot_dir]) == real_ws_dir
+                        and slot_dir != real_ws_dir
+                        and os.path.isdir(slot_dir)
+                        and not os.listdir(slot_dir)
+                    ):
+                        os.rmdir(slot_dir)
+                        break
+        except FileNotFoundError:
+            pass
         except OSError:
             logger.exception("Failed to remove physical file for conversation %s", conversation_id)
 
@@ -546,12 +578,24 @@ async def search_documents(query: str, workspace_id: int, limit: int = 5, conver
 async def delete_document_chunks(filename: str, workspace_id: int, conversation_id: int = None) -> int:
     async with AsyncSessionLocal() as session:
         if conversation_id is not None:
+            cd_any = aliased(ConversationDocument)
+            has_any_link = exists(select(1).where(cd_any.document_id == Document.id))
             stmt = (
                 select(Document)
-                .join(ConversationDocument, ConversationDocument.document_id == Document.id)
+                .outerjoin(
+                    ConversationDocument,
+                    (ConversationDocument.document_id == Document.id)
+                    & (ConversationDocument.conversation_id == conversation_id),
+                )
                 .where(
                     Document.workspace_id == workspace_id,
-                    ConversationDocument.conversation_id == conversation_id,
+                    or_(
+                        ConversationDocument.conversation_id == conversation_id,
+                        (
+                            not_(has_any_link)
+                            & (Document.metadata_json["conversation_id"].as_string() == str(conversation_id))
+                        ),
+                    ),
                 )
             )
             result = await session.execute(stmt)
@@ -644,6 +688,8 @@ async def delete_conversation_documents_only(conversation_id: int, workspace_id:
 
         doc_ids_to_unlink = []
         doc_ids_to_delete = []
+        kg_reassign_by_target: dict[int, list[int]] = {}
+        shared_kg_chunk_ids: set[int] = set()
         sources_to_check = set()
         files_to_check = set()
 
@@ -654,7 +700,11 @@ async def delete_conversation_documents_only(conversation_id: int, workspace_id:
                 if conversation_id not in doc_links:
                     continue
                 doc_ids_to_unlink.append(doc.id)
-                if doc_links - {conversation_id}:
+                remaining_links = doc_links - {conversation_id}
+                if remaining_links:
+                    target_conv_id = min(remaining_links)
+                    kg_reassign_by_target.setdefault(target_conv_id, []).append(doc.id)
+                    shared_kg_chunk_ids.add(doc.id)
                     continue
             elif _coerce_conversation_id(meta.get("conversation_id")) != conversation_id:
                 continue
@@ -671,7 +721,7 @@ async def delete_conversation_documents_only(conversation_id: int, workspace_id:
         if files_to_check or sources_to_check:
             del_set = set(doc_ids_to_delete)
             other_exact_sources = set()
-            other_files = set()
+            other_exact_files = set()
             for od in docs:
                 if od.id in del_set:
                     continue
@@ -682,13 +732,20 @@ async def delete_conversation_documents_only(conversation_id: int, workspace_id:
                 for key in ("source", "frame_path"):
                     v = m.get(key)
                     if isinstance(v, str) and v:
-                        other_files.add(v)
-                        other_files.add(os.path.basename(v))
+                        other_exact_files.add(v)
             orphaned_sources = sorted(s for s in sources_to_check if s not in other_exact_sources)
-            orphaned_file_targets = sorted(
-                f for f in files_to_check if f not in other_files and os.path.basename(f) not in other_files
-            )
+            orphaned_file_targets = sorted(f for f in files_to_check if f not in other_exact_files)
 
+        # Reassign shared-doc KG triplets BEFORE deleting remaining conversation KG triplets
+        for target_conv_id, shared_chunk_ids in kg_reassign_by_target.items():
+            await session.execute(
+                update(KnowledgeGraph)
+                .where(
+                    KnowledgeGraph.conversation_id == conversation_id,
+                    KnowledgeGraph.chunk_id.in_(shared_chunk_ids),
+                )
+                .values(conversation_id=target_conv_id)
+            )
         if doc_ids_to_unlink:
             await session.execute(
                 delete(ConversationDocument).where(
@@ -708,9 +765,14 @@ async def delete_conversation_documents_only(conversation_id: int, workspace_id:
                 DocumentTask.conversation_id == conversation_id,
             )
         )
+        # Flush, delete Chroma vectors BEFORE committing Postgres so a Chroma failure rolls back cleanly!
+        await session.flush()
+        if orphaned_sources:
+            from backend.database.vector_db import delete_vector_store_sources
+            await asyncio.to_thread(delete_vector_store_sources, orphaned_sources, workspace_id=workspace_id)
         await session.commit()
 
-    return orphaned_sources, orphaned_file_targets
+    return [], orphaned_file_targets
 
 
 async def get_files_for_workspace(workspace_id: int, conversation_id: int = None) -> list:
@@ -797,12 +859,24 @@ async def get_document_paths_for_file(
     seen: set[str] = set()
     async with AsyncSessionLocal() as session:
         if conversation_id is not None:
+            cd_any = aliased(ConversationDocument)
+            has_any_link = exists(select(1).where(cd_any.document_id == Document.id))
             stmt = (
                 select(Document.metadata_json)
-                .join(ConversationDocument, ConversationDocument.document_id == Document.id)
+                .outerjoin(
+                    ConversationDocument,
+                    (ConversationDocument.document_id == Document.id)
+                    & (ConversationDocument.conversation_id == conversation_id),
+                )
                 .where(
                     Document.workspace_id == workspace_id,
-                    ConversationDocument.conversation_id == conversation_id,
+                    or_(
+                        ConversationDocument.conversation_id == conversation_id,
+                        (
+                            not_(has_any_link)
+                            & (Document.metadata_json["conversation_id"].as_string() == str(conversation_id))
+                        ),
+                    ),
                 )
             )
         else:

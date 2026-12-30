@@ -104,9 +104,11 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
     slot_dir = os.path.join(frames_dir, slot_id) if workspace_id is not None else frames_dir
     frame_ws_segment = f"{ws_segment}{slot_id}/" if workspace_id is not None else ws_segment
     os.makedirs(slot_dir, exist_ok=True)
+    # Escape '%' in filename so FFmpeg never interprets user filenames as strftime/format specifiers
+    safe_frame_base = base_name_no_ext.replace("%", "%%")
     try:
         logger.info("Extracting visual keyframes from video: %s", filename)
-        frame_pattern = os.path.join(slot_dir, f"{base_name_no_ext}_frame_%03d.jpg")
+        frame_pattern = os.path.join(slot_dir, f"{safe_frame_base}_frame_%03d.jpg")
 
         ffmpeg_frame_cmd = [
             ffmpeg_path, "-y",
@@ -170,9 +172,16 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(extracted_frames)) as executor:
                 frame_chunks = list(executor.map(process_single_frame, enumerate(extracted_frames)))
                 chunks.extend(frame_chunks)
+        elif workspace_id is not None and os.path.isdir(slot_dir) and not os.listdir(slot_dir):
+            os.rmdir(slot_dir)
             
     except Exception as e:
-        print(f"Failed to extract/caption visual keyframes for video {filename}: {e}")
+        logger.warning("Failed to extract/caption visual keyframes for video %s: %s", filename, e)
+        if workspace_id is not None and os.path.isdir(slot_dir) and not os.listdir(slot_dir):
+            try:
+                os.rmdir(slot_dir)
+            except OSError:
+                pass
         
     # If both failed, ensure at least a base document index is created
     if not chunks:

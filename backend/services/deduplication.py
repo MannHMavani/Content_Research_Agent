@@ -48,7 +48,11 @@ def normalize_canonical_url(url: str) -> str:
         return ""
 
     raw_url = url.strip()
-    parsed = urllib.parse.urlparse(raw_url)
+    try:
+        parsed = urllib.parse.urlparse(raw_url)
+    except ValueError:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=400, detail="Malformed URL.")
 
     scheme = (parsed.scheme or "https").lower()
     if scheme in ["http", "https"]:
@@ -86,16 +90,20 @@ def normalize_canonical_url(url: str) -> str:
             if "list" in query_dict:
                 filtered["list"] = query_dict["list"]
             query_dict = filtered
-    # 2. GitHub Canonicalization (exact host match only)
+    # 2. GitHub Canonicalization (preserve subpaths like /issues/123 or /pull/45; only collapse repo root / tree)
     elif hostname == "github.com" or hostname == "www.github.com":
         netloc = "github.com"
         parts = [p for p in path.split("/") if p]
-        if len(parts) >= 2:
+        if len(parts) == 2:
+            owner = parts[0]
+            repo = parts[1].removesuffix(".git")
+            path = f"/{owner}/{repo}"
+        elif len(parts) >= 3 and parts[1].endswith(".git"):
             owner = parts[0]
             repo = parts[1].removesuffix(".git")
             path = f"/{owner}/{repo}"
         else:
-            path = path.rstrip("/").removesuffix(".git") or "/"
+            path = path.rstrip("/") or "/"
         query_dict = {}
     # 3. Standard Web URLs
     else:

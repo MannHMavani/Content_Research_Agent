@@ -11,12 +11,15 @@ from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_fi
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 logger = logging.getLogger(__name__)
 
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 
 def parse_github_repo(url: str) -> tuple[str, str]:
     """Parses owner and repo name strictly from github.com URLs."""
-    parsed = urlparse((url or "").strip())
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid GitHub URL. Format: https://github.com/owner/repository")
     host = (parsed.hostname or "").lower()
     if parsed.scheme.lower() not in ("http", "https") or host not in ("github.com", "www.github.com"):
         raise HTTPException(status_code=400, detail="Invalid GitHub URL. Format: https://github.com/owner/repository")
@@ -109,7 +112,9 @@ async def extract_github_repo_docs(url: str, workspace_id: int | None = None) ->
         extra_docs = []
         for doc_path in doc_files_to_fetch:
             try:
-                raw_doc_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{default_branch}/{doc_path}"
+                quoted_branch = quote(default_branch, safe="")
+                quoted_path = quote(doc_path, safe="/")
+                raw_doc_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{quoted_branch}/{quoted_path}"
                 async with client.stream("GET", raw_doc_url, headers=headers) as raw_resp:
                     if raw_resp.status_code == 200:
                         buf = bytearray()

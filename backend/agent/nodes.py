@@ -67,14 +67,25 @@ def _format_bounded_chat_history(messages, max_messages: int = 8, max_chars: int
     """Formats recent chat messages within a strict character budget to prevent TPM overflow."""
     if not messages:
         return "No previous chat history."
+    role_map = {"human": "User", "ai": "AI", "system": "System"}
     lines: List[str] = []
     total = 0
     for msg in reversed(list(messages)[-max_messages:]):
-        role = "User" if getattr(msg, "type", "") == "human" else "AI"
         content = str(getattr(msg, "content", "") or "").strip()
-        if len(content) > 600:
-            content = content[:600] + "..."
-        line = f"{role}: {content}\n"
+        if not content:
+            continue
+        role = role_map.get(getattr(msg, "type", ""), "AI")
+        prefix = f"{role}: "
+        # Strictly enforce max_chars even for a single message
+        remaining = max_chars - total - len(prefix) - 1
+        if remaining <= 20:
+            if lines:
+                break
+            remaining = max(1, max_chars - len(prefix) - 1)
+        cap = min(600, remaining)
+        if len(content) > cap:
+            content = content[: max(1, cap - 3)] + "..."
+        line = f"{prefix}{content}\n"
         if lines and total + len(line) > max_chars:
             break
         lines.append(line)
@@ -93,72 +104,126 @@ def budget_and_deduplicate_evidence(docs: List[str], max_chars: int = 7500) -> s
     selected = []
     current_len = 0
     seen_signatures = set()
+    truncated_for_budget = False
+    unique_count = 0
 
     for doc in docs:
         doc_clean = doc.strip()
         if not doc_clean:
             continue
 
-        # Deduplicate using body signature (after "\nContent:") so long media/file headers
-        # never cause distinct chunks from the same file or timestamp to collide.
-        sig_source = doc_clean.split("\nContent:", 1)[1].strip() if "\nContent:" in doc_clean else doc_clean
-        signature = (doc_clean[:40].lower(), sig_source[:120].lower(), len(sig_source))
+        # Deduplicate using FULL header line + normalized body prefix (ignoring truncation ellipsis/length
+        # so a full chunk from retrieve_node and its 650-char truncated twin deduplicate cleanly, while
+        # distinct pages/files sharing long boilerplate prefixes never collide).
+        if "\nContent:" in doc_clean:
+            header_part, body_part = doc_clean.split("\nContent:", 1)
+            body_norm = re.sub(r"\.\.\.$", "", body_part.strip()).strip()[:200].lower()
+            signature = (header_part.strip().lower(), body_norm)
+        else:
+            body_norm = re.sub(r"\.\.\.$", "", doc_clean).strip()[:200].lower()
+            signature = ("", body_norm)
+
         if signature in seen_signatures:
             continue
         seen_signatures.add(signature)
+        unique_count += 1
 
         doc_len = len(doc_clean)
         if current_len + doc_len > max_chars:
             remaining_budget = max_chars - current_len
             if remaining_budget > 250:
                 selected.append(doc_clean[:remaining_budget] + "\n...(excerpt truncated for token budget)")
-            break
-
-        selected.append(doc_clean)
-        current_len += doc_len
+                current_len = max_chars
+                truncated_for_budget = True
+            else:
+                truncated_for_budget = True
+                # Continue scanning so a smaller high-value doc can still fit
+                continue
+        else:
+            selected.append(doc_clean)
+            current_len += doc_len
 
     result = "\n\n".join(selected)
-    if len(selected) < len(docs):
-        result += f"\n\n[Context Budget: Packed top {len(selected)} prioritized excerpts from {len(docs)} total gathered sources to stay within API rate limit budget]"
+    if truncated_for_budget and len(selected) < unique_count:
+        result += f"\n\n[Context Budget: Packed top {len(selected)} prioritized excerpts from {unique_count} unique sources to stay within API rate limit budget]"
     return result
 
 
-def _extract_balanced_json_object(text: str) -> str | None:
-    start = text.find("{")
-    if start == -1:
-        return None
-    depth = 0
-    in_string = False
-    escape = False
-    for idx in range(start, len(text)):
-        ch = text[idx]
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : idx + 1]
-    return None
+def _extract_response_text(response) -> str:
+    content = getattr(response, "content", response)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return str(content or "")
+
+
+def _parse_first_valid_json_object(text: str) -> dict | None:
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            return None
+        depth = 0
+        in_string = False
+        escape = False
+        end = -1
+        for pos in range(start, len(text)):
+            ch = text[pos]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos
+                    break
+        if end == -1:
+            return None
+        try:
+            obj = json.loads(text[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = start + 1
 
 
 def parse_llm_json(response) -> dict:
     """Helper to parse JSON from LLMs that may include <think>...</think> reasoning tags or markdown blocks."""
-    text = getattr(response, "content", str(response))
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL).strip()
-    match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', text, re.DOTALL)
-    candidate = match.group(1).strip() if match else text
-    raw_json = _extract_balanced_json_object(candidate) or candidate
-    return json.loads(raw_json)
+    text = _extract_response_text(response)
+    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL | re.IGNORECASE).strip()
+
+    # Prefer ```json ... ``` blocks first, then any other fenced block, then raw prose scan
+    for fence_pattern in (
+        r'```json\s*([\s\S]*?)\s*```',
+        r'```[a-zA-Z0-9_-]*\s*([\s\S]*?)\s*```',
+    ):
+        for match in re.finditer(fence_pattern, text, re.IGNORECASE):
+            parsed = _parse_first_valid_json_object(match.group(1).strip())
+            if parsed is not None:
+                return parsed
+
+    parsed = _parse_first_valid_json_object(text)
+    if parsed is not None:
+        return parsed
+    return json.loads(text)
 
 async def router_node(state: AgentState):
     """
@@ -203,7 +268,7 @@ async def router_node(state: AgentState):
         logger.debug("Routing (instant heuristic): insight")
         return {"generation": "insight"}
 
-    print(f"Routing via LLM: {raw_question}")
+    logger.debug("Routing via LLM: %s", raw_question[:200])
     llm = get_llm(streaming=False)
 
     prompt = PromptTemplate.from_template(
@@ -413,8 +478,11 @@ async def evaluate_context_node(state: AgentState):
         logger.info("No documents retrieved from local database. Web search is required.")
         return {"needs_search": True}
 
-    # If the user explicitly asks for web search or online info
-    if any(k in question for k in ["search web", "google this", "online", "latest news", "internet search"]):
+    # Explicit web search only when requested via clear phrases (word-boundary, not forced local-doc mode)
+    if forced_mode in {"summarize", "compare", "extract", "insight", "qa"}:
+        return {"needs_search": False}
+
+    if re.search(r"\b(?:search (?:the )?web|google this|look up online|latest news|internet search)\b", question):
         logger.info("Web search explicitly requested by user.")
         return {"needs_search": True}
 
@@ -685,25 +753,33 @@ Respond with valid JSON ONLY:
 """
     )
 
-    # Sample the most recently gathered evidence (plus initial seed) so Hop 1+ additions are evaluated
-    sample_docs = (documents[:2] + documents[-6:]) if len(documents) > 8 else documents
-    context_snippet = "\n---\n".join(sample_docs) if sample_docs else "No evidence collected yet."
+    # Pack newest gathered evidence first so front-truncation never discards Hop 1+ findings
+    prioritized_docs = (list(reversed(documents[-6:])) + documents[:2]) if len(documents) > 8 else list(reversed(documents))
+    context_snippet = "\n---\n".join(prioritized_docs) if prioritized_docs else "No evidence collected yet."
     if len(context_snippet) > 4000:
         context_snippet = context_snippet[:4000] + "\n...(truncated for evaluation)"
 
     chain = prompt | llm
     is_complete = True
-    follow_up_queries = []
-    gaps = []
+    follow_up_queries: list[str] = []
+    gaps: list[str] = []
 
     try:
         resp = await chain.ainvoke({"question": question, "context_snippet": context_snippet})
         parsed = parse_llm_json(resp)
-        is_complete = parsed.get("is_complete", True)
-        follow_up_queries = parsed.get("follow_up_queries", [])
-        gaps = parsed.get("gaps", [])
+        is_complete = bool(parsed.get("is_complete", True))
+        raw_queries = parsed.get("follow_up_queries", [])
+        if isinstance(raw_queries, list):
+            follow_up_queries = [str(q).strip() for q in raw_queries if str(q).strip()][:2]
+        elif isinstance(raw_queries, str) and raw_queries.strip():
+            follow_up_queries = [raw_queries.strip()]
+        raw_gaps = parsed.get("gaps", [])
+        if isinstance(raw_gaps, list):
+            gaps = [str(g).strip() for g in raw_gaps if str(g).strip()][:3]
+        elif isinstance(raw_gaps, str) and raw_gaps.strip():
+            gaps = [raw_gaps.strip()]
     except Exception as e:
-        print(f"Gap analyzer reflection note: {e}")
+        logger.warning("Gap analyzer reflection note: %s", e)
         is_complete = True
 
     if is_complete or not follow_up_queries:
@@ -724,7 +800,7 @@ Respond with valid JSON ONLY:
         )
         return {
             "generation": "continue_research",
-            "sub_questions": [str(q).strip() for q in follow_up_queries[:2]],
+            "sub_questions": follow_up_queries,
             "identified_gaps": gaps,
             "research_hop": hop + 1
         }

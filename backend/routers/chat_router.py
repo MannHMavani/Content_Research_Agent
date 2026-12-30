@@ -1,7 +1,13 @@
 import logging
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Path, Query, Depends, WebSocket, WebSocketDisconnect
-from backend.schemas.api_models import ChatRequest, CreateConversationRequest, RenameConversationRequest
+from backend.schemas.api_models import (
+    ChatRequest,
+    CreateConversationRequest,
+    MAX_CHAT_MESSAGE_CHARS,
+    RenameConversationRequest,
+    VALID_CHAT_MODES,
+)
 from backend.utils.responses import success_response
 from backend.agent.workflow import research_agent
 from backend.database.database import (
@@ -97,10 +103,11 @@ async def run_agent(message: str, force_mode: str = None, conversation_id: int =
         # Save to DB only when conversation is valid and generation is not a synthetic error string
         new_title = None
         if conversation_id is not None and generation and not _is_error_generation(generation):
-            await add_message(conversation_id, "user", message)
-            await add_message(conversation_id, "bot", generation)
-            if workspace_id is not None:
-                new_title = await maybe_auto_title_conversation(conversation_id, workspace_id, message)
+            if await verify_conversation_owner(conversation_id, workspace_id):
+                await add_message(conversation_id, "user", message)
+                await add_message(conversation_id, "bot", generation)
+                if workspace_id is not None:
+                    new_title = await maybe_auto_title_conversation(conversation_id, workspace_id, message)
 
         return success_response(
             message="Answer Fetched Successful",
@@ -207,6 +214,15 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
             if not message:
                 await _safe_ws_send(websocket, {"type": "error", "message": "Missing message content."})
                 continue
+            if len(message) > MAX_CHAT_MESSAGE_CHARS:
+                await _safe_ws_send(websocket, {"type": "error", "message": f"Message must be {MAX_CHAT_MESSAGE_CHARS} characters or fewer."})
+                continue
+
+            if mode is not None:
+                if not isinstance(mode, str) or (mode.strip() and mode.strip().lower() not in VALID_CHAT_MODES):
+                    await _safe_ws_send(websocket, {"type": "error", "message": "Unsupported mode."})
+                    continue
+                mode = mode.strip().lower() or None
 
             try:
                 conversation_id = _parse_ws_conversation_id(raw_conversation_id)
@@ -258,10 +274,11 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                     if event_type == "on_custom_event" and event.get("name") == "research_step":
                         step_data = event.get("data", {})
                         if step_data:
-                            await websocket.send_json({
+                            if not await _safe_ws_send(websocket, {
                                 "type": "research_step",
                                 **step_data
-                            })
+                            }):
+                                raise WebSocketDisconnect(code=1006)
 
                     # 2. Token Streaming from LLM (including deep_synthesizer)
                     elif event_type == "on_chat_model_stream":
@@ -270,7 +287,8 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                             text = _extract_chunk_text(chunk)
                             if text:
                                 full_response += text
-                                await websocket.send_json({"type": "chunk", "text": text})
+                                if not await _safe_ws_send(websocket, {"type": "chunk", "text": text}):
+                                    raise WebSocketDisconnect(code=1006)
 
                     elif event_type == "on_chain_end" and event.get("name") == "LangGraph":
                         output = event.get("data", {}).get("output", {})
@@ -280,7 +298,8 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                                 full_response = gen
                             elif gen != full_response:
                                 full_response = gen
-                                await websocket.send_json({"type": "replace", "text": full_response})
+                                if not await _safe_ws_send(websocket, {"type": "replace", "text": full_response}):
+                                    raise WebSocketDisconnect(code=1006)
             except WebSocketDisconnect:
                 raise
             except Exception:
@@ -294,8 +313,8 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
                     break
                 continue
 
-            # Save to DB if conversation is valid
-            if conversation_id is not None and full_response:
+            # Save to DB if conversation still exists and is owned by workspace
+            if conversation_id is not None and full_response and await verify_conversation_owner(conversation_id, workspace_id):
                 await add_message(conversation_id, "user", message)
                 await add_message(conversation_id, "bot", full_response)
                 # Check for auto-titling if this is the first exchange

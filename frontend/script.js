@@ -22,6 +22,8 @@ let _loadConvsSeq = 0;
 const ALLOWED_SANITIZE_URI_REGEXP = /^(?:(?:https?|media):|\/(?![/\\])|#)/i;
 const BLOCKED_DATA_URI_ATTRS = new Set(['src', 'href', 'xlink:href', 'action', 'formaction', 'poster']);
 const _domPurifyHookedInstances = new WeakSet();
+let _imageModalHideTimer = null;
+let _kgModalHideTimer = null;
 
 function escapeHtml(value) {
     if (value === null || value === undefined) return "";
@@ -33,6 +35,23 @@ function escapeHtml(value) {
         .replace(/'/g, "&#39;");
 }
 
+function hasUnsafePathTraversal(rawPath) {
+    let decoded = rawPath;
+    for (let i = 0; i < 2; i++) {
+        try {
+            const next = decodeURIComponent(decoded);
+            if (next === decoded) break;
+            decoded = next;
+        } catch (_) {
+            break;
+        }
+    }
+    if (decoded.includes("\\") || decoded.includes("\x00")) return true;
+    const withoutQuery = decoded.split(/[?#]/, 1)[0];
+    const segments = withoutQuery.split("/");
+    return segments.some(seg => seg === ".." || seg === ".");
+}
+
 function sanitizeUrl(rawUrl) {
     if (rawUrl === null || rawUrl === undefined) return "";
     const trimmed = String(rawUrl).trim();
@@ -41,6 +60,19 @@ function sanitizeUrl(rawUrl) {
     const stripped = trimmed.replace(/[\u0000-\u0020\u007f]+/g, "");
     if (!stripped) return "";
     if (stripped.startsWith("/") && !stripped.startsWith("//") && !stripped.startsWith("/\\")) {
+        // Inline dot-segment traversal check (blocks /storage/../auth/logout) while keeping sanitizeUrl self-contained
+        let decoded = stripped;
+        for (let i = 0; i < 2; i++) {
+            try {
+                const next = decodeURIComponent(decoded);
+                if (next === decoded) break;
+                decoded = next;
+            } catch (_) {
+                break;
+            }
+        }
+        if (decoded.includes("\\") || decoded.includes("\x00")) return "";
+        if (decoded.split(/[?#]/, 1)[0].split("/").some(seg => seg === ".." || seg === ".")) return "";
         return trimmed;
     }
     const schemeMatch = stripped.match(/^([a-z][a-z0-9+.-]*):/i);
@@ -224,33 +256,42 @@ function connectWebSocket() {
                     activeStreamText = data.text || "";
                 }
             } else if (data.type === "end") {
-                if (belongsToActiveConv && activeStreamMessageId) {
-                    finalizeResearchStepper(activeStreamMessageId);
-                    updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
-                }
-                activeStreamMessageId = null;
-                activeStreamText = "";
-                activeStreamStepperSteps = [];
-                activeStreamConversationId = null;
-                isStreamInFlight = false;
-            } else if (data.type === "error") {
-                if (activeLoadingId) {
-                    removeLoading(activeLoadingId);
-                    activeLoadingId = null;
-                }
-                if (belongsToActiveConv) {
-                    if (activeStreamMessageId) {
-                        updateBotStreamMessage(activeStreamMessageId, "**Error:** " + data.message, true);
-                    } else {
-                        appendMessage("bot", "**Error:** " + data.message);
+                try {
+                    if (belongsToActiveConv && activeStreamMessageId) {
+                        if (!document.getElementById(activeStreamMessageId)) {
+                            appendBotStreamMessage(activeStreamMessageId);
+                        }
+                        finalizeResearchStepper(activeStreamMessageId);
+                        updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
                     }
-                    showToast(data.message || "Execution error", "error");
+                } finally {
+                    activeStreamMessageId = null;
+                    activeStreamText = "";
+                    activeStreamStepperSteps = [];
+                    activeStreamConversationId = null;
+                    isStreamInFlight = false;
                 }
-                activeStreamMessageId = null;
-                activeStreamText = "";
-                activeStreamStepperSteps = [];
-                activeStreamConversationId = null;
-                isStreamInFlight = false;
+            } else if (data.type === "error") {
+                try {
+                    if (activeLoadingId) {
+                        removeLoading(activeLoadingId);
+                        activeLoadingId = null;
+                    }
+                    if (belongsToActiveConv) {
+                        if (activeStreamMessageId && document.getElementById(activeStreamMessageId)) {
+                            updateBotStreamMessage(activeStreamMessageId, "**Error:** " + data.message, true);
+                        } else {
+                            appendMessage("bot", "**Error:** " + data.message);
+                        }
+                        showToast(data.message || "Execution error", "error");
+                    }
+                } finally {
+                    activeStreamMessageId = null;
+                    activeStreamText = "";
+                    activeStreamStepperSteps = [];
+                    activeStreamConversationId = null;
+                    isStreamInFlight = false;
+                }
             }
         } catch (e) {
             console.error("Error processing websocket message:", e);
@@ -295,9 +336,11 @@ window.addEventListener('DOMContentLoaded', async () => {
 // 1.5 CONVERSATION MANAGEMENT
 // ==========================================
 async function loadConversations() {
+    const reqSeq = ++_loadConvsSeq;
     try {
         const response = await fetch(`${API_URL}/tools/conversations`);
         const data = await response.json();
+        if (reqSeq !== _loadConvsSeq) return;
         const list = document.getElementById("conversation-list");
         if (!list) return;
         list.innerHTML = "";
@@ -490,13 +533,14 @@ async function createNewConversation() {
 async function switchConversation(id) {
     const reqSeq = ++_switchConvSeq;
     currentConversationId = id;
-    // Clear any in-flight DOM target from another conversation so chunks never bleed across chats
-    if (activeStreamConversationId !== null && activeStreamConversationId !== id) {
-        activeStreamMessageId = null;
-    }
     const history = document.getElementById("chat-history");
     history.innerHTML = "";
 
+    // Immediately clear stale sidebar files so users can never delete Conv A's file under Conv B's ID
+    const fileListEl = document.getElementById("file-list");
+    const fileTitleEl = document.getElementById("file-list-title");
+    if (fileListEl) fileListEl.innerHTML = "";
+    if (fileTitleEl) fileTitleEl.classList.add("hidden");
 
     // Enable inputs since a chat is active
     updateInputsState(true);
@@ -521,6 +565,17 @@ async function switchConversation(id) {
     }
 
     if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
+    // Restore active streaming bubble when user switches away and back mid-stream
+    if (isStreamInFlight && activeStreamConversationId === id) {
+        if (!activeStreamMessageId) {
+            activeStreamMessageId = "stream-" + Date.now();
+        }
+        if (!document.getElementById(activeStreamMessageId)) {
+            appendBotStreamMessage(activeStreamMessageId);
+        }
+        updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
+    }
+
     // Fetch and populate active files for this conversation
     await fetchActiveFiles(id);
     if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
@@ -1106,7 +1161,7 @@ function updateCardPipelineStepper(card, stage, progress) {
     });
 }
 
-function trackIngestionProgress(taskId, filename) {
+function trackIngestionProgress(taskId, filename, originConversationId = currentConversationId) {
     const list = document.getElementById("active-ingestions-list");
     const meta = getIngestChannelMeta(filename);
 
@@ -1260,9 +1315,11 @@ function trackIngestionProgress(taskId, filename) {
                 updateCardPipelineStepper(currentCard, "COMPLETED", 100);
 
                 showToast(`Indexed ${meta.cleanName} (${data.chunks_processed || 0} chunks in ${totalSecs}s)`, "success");
-                addFileCard(filename);
-                if (typeof updateKnowledgeGraphBadge === 'function') {
-                    updateKnowledgeGraphBadge(currentConversationId);
+                if (currentConversationId === originConversationId) {
+                    addFileCard(filename);
+                    if (typeof updateKnowledgeGraphBadge === 'function') {
+                        updateKnowledgeGraphBadge(originConversationId);
+                    }
                 }
 
                 setTimeout(() => {
@@ -1280,12 +1337,45 @@ function trackIngestionProgress(taskId, filename) {
 
         const handleSseError = (e) => {
             if (isCompleted) return;
-            console.warn("SSE connection error for task", taskId, e);
+            isCompleted = true;
             clearInterval(timerInterval);
             if (sseSource) sseSource.close();
 
-            // Seamless fallback to polling
-            pollTaskStatus(taskId, filename, startTime);
+            // Check if server emitted an explicit terminal FAILED JSON event
+            if (e && typeof e.data === "string" && e.data.trim()) {
+                try {
+                    const errPayload = JSON.parse(e.data);
+                    if (errPayload && errPayload.status === "FAILED") {
+                        const msg = errPayload.error_message || errPayload.message || "Ingestion failed";
+                        showToast(`Failed to process ${filename}: ${msg}`, "error");
+                        const currentCard = document.getElementById(cardId);
+                        if (currentCard) {
+                            currentCard.className = "apple-card-spring p-3 rounded-2xl bg-rose-50/60 dark:bg-rose-950/30 border border-rose-300/80 dark:border-rose-500/30 shadow-sm backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+                            const msgEl = currentCard.querySelector(".task-msg");
+                            if (msgEl) msgEl.textContent = msg;
+                            const iconEl = currentCard.querySelector(".task-icon");
+                            if (iconEl) {
+                                iconEl.textContent = "error";
+                                iconEl.className = "task-icon material-symbols-rounded text-xs text-rose-500 shrink-0";
+                            }
+                            const pctEl = currentCard.querySelector(".task-pct");
+                            if (pctEl) {
+                                pctEl.textContent = "Failed";
+                                pctEl.className = "task-pct px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-[10px] font-bold";
+                            }
+                            setTimeout(() => {
+                                currentCard.remove();
+                                updateActiveIngestionTrayCount();
+                            }, 5000);
+                        }
+                        return;
+                    }
+                } catch (_) {}
+            }
+
+            console.warn("SSE connection error for task", taskId, e);
+            // Seamless fallback to polling (preserving origin conversation and current progress)
+            pollTaskStatus(taskId, filename, startTime, originConversationId);
         };
         sseSource.addEventListener("error", handleSseError);
         sseSource.addEventListener("failed", handleSseError);
@@ -1293,17 +1383,20 @@ function trackIngestionProgress(taskId, filename) {
     } catch (err) {
         console.warn("Could not initiate EventSource, falling back to polling:", err);
         clearInterval(timerInterval);
-        pollTaskStatus(taskId, filename, startTime);
+        pollTaskStatus(taskId, filename, startTime, originConversationId);
     }
 }
 
-async function pollTaskStatus(taskId, filename, existingStartTime) {
+async function pollTaskStatus(taskId, filename, existingStartTime, originConversationId = currentConversationId) {
     const pollInterval = 2000;
     const maxRetries = 150; // up to 5 minutes
     let retries = 0;
     const cardId = `ingestion-task-${taskId}`;
     const startTime = existingStartTime || performance.now();
     const meta = getIngestChannelMeta(filename);
+    const existingCard = document.getElementById(cardId);
+    const existingBar = existingCard ? existingCard.querySelector(".task-bar") : null;
+    let maxPctSeen = existingBar ? (parseInt(existingBar.style.width, 10) || 20) : 20;
 
     const poll = async () => {
         try {
@@ -1352,9 +1445,11 @@ async function pollTaskStatus(taskId, filename, existingStartTime) {
                         updateCardPipelineStepper(currentCard, "COMPLETED", 100);
 
                         showToast(`Indexed ${meta.cleanName} (${task.chunks_processed || 0} chunks in ${totalSecs}s)`, "success");
-                        addFileCard(filename);
-                        if (typeof updateKnowledgeGraphBadge === 'function') {
-                            updateKnowledgeGraphBadge(currentConversationId);
+                        if (currentConversationId === originConversationId) {
+                            addFileCard(filename);
+                            if (typeof updateKnowledgeGraphBadge === 'function') {
+                                updateKnowledgeGraphBadge(originConversationId);
+                            }
                         }
 
                         setTimeout(() => {
@@ -1367,9 +1462,11 @@ async function pollTaskStatus(taskId, filename, existingStartTime) {
                         }, 1200);
                     } else {
                         showToast(`Successfully indexed ${filename} (${task.chunks_processed || 0} chunks)`, "success");
-                        addFileCard(filename);
-                        if (typeof updateKnowledgeGraphBadge === 'function') {
-                            updateKnowledgeGraphBadge(currentConversationId);
+                        if (currentConversationId === originConversationId) {
+                            addFileCard(filename);
+                            if (typeof updateKnowledgeGraphBadge === 'function') {
+                                updateKnowledgeGraphBadge(originConversationId);
+                            }
                         }
                     }
                     return;
@@ -1396,14 +1493,14 @@ async function pollTaskStatus(taskId, filename, existingStartTime) {
                     }
                     return;
                 } else {
-                    // Task still processing
+                    // Task still processing (never regress progress bar backwards)
                     if (currentCard) {
-                        const pct = Math.min(85, 20 + retries * 5);
+                        maxPctSeen = Math.max(maxPctSeen, Math.min(85, 20 + retries * 5));
                         const pctEl = currentCard.querySelector(".task-pct");
                         const barEl = currentCard.querySelector(".task-bar");
-                        if (pctEl) pctEl.textContent = `${pct}%`;
-                        if (barEl) barEl.style.width = `${pct}%`;
-                        updateCardPipelineStepper(currentCard, "PROCESSING", pct);
+                        if (pctEl) pctEl.textContent = `${maxPctSeen}%`;
+                        if (barEl) barEl.style.width = `${maxPctSeen}%`;
+                        updateCardPipelineStepper(currentCard, "PROCESSING", maxPctSeen);
                     }
                 }
             }
@@ -1771,7 +1868,17 @@ async function resetSession() {
             const data = await response.json();
             if (!response.ok || data.status !== 200) throw new Error(data.message || "Could not reset session.");
 
-            // UI Cleanup
+            // UI Cleanup + reset any in-flight stream state so sends are never left stuck
+            if (activeLoadingId) {
+                removeLoading(activeLoadingId);
+                activeLoadingId = null;
+            }
+            isStreamInFlight = false;
+            activeStreamConversationId = null;
+            activeStreamMessageId = null;
+            activeStreamText = "";
+            activeStreamStepperSteps = [];
+
             document.getElementById("chat-history").innerHTML = "";
             document.getElementById("file-list").innerHTML = "";
             document.getElementById("file-list-title").classList.add("hidden");
@@ -2261,79 +2368,91 @@ function prepareMarkdownText(text) {
         .replace(/\u2013/g, "-")           // En-dash -> standard hyphen
         .replace(/\u200b/g, "");           // Zero-width space -> remove
 
-    // 2. Check if there is text outside <think>...</think>
-    const withoutThink = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/<think>[\s\S]*$/gi, "").trim();
-    
-    if (withoutThink.length > 0) {
-        cleaned = withoutThink;
+    // 2. Strip <think>...</think> blocks cleanly (never leak unclosed reasoning mid-stream)
+    const hasUnclosedThink = /<think>/i.test(cleaned) && !/<\/think>/i.test(cleaned);
+    if (hasUnclosedThink) {
+        const beforeThink = cleaned.replace(/<think>[\s\S]*$/i, "").trim();
+        if (!beforeThink) return "";
+        cleaned = beforeThink;
     } else {
-        // Fallback: If content was inside think tags, strip only the tags so text is still visible
-        cleaned = cleaned.replace(/<\/?think>/gi, "").trim();
+        const withoutThink = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+        cleaned = withoutThink.length > 0 ? withoutThink : cleaned.replace(/<\/?think>/gi, "").trim();
     }
-    
-    // Strip redundant outer ```markdown ... ``` wrapper only if there are no inner fence boundaries
-    const outerCodeBlockRegex = /^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/i;
+
+    // Strip redundant outer ```markdown ... ``` or ```md ... ``` wrapper ONLY (preserve plain code blocks)
+    const outerCodeBlockRegex = /^```(?:markdown|md)\s*\n([\s\S]*?)\n```$/i;
     const match = cleaned.match(outerCodeBlockRegex);
     if (match && !match[1].includes("```")) {
         cleaned = match[1].trim();
     }
-    
-    // Pre-process markdown images with balanced parentheses so payloads like javascript:alert(1) are captured completely
+
+    // Pre-process markdown images while skipping fenced code blocks and inline code spans
     let result = "";
     let idx = 0;
     while (idx < cleaned.length) {
-        const imgStart = cleaned.indexOf("![", idx);
-        if (imgStart === -1) {
-            result += cleaned.slice(idx);
-            break;
-        }
-        const altEnd = cleaned.indexOf("](", imgStart + 2);
-        if (altEnd === -1) {
-            result += cleaned.slice(idx);
-            break;
-        }
-        const alt = cleaned.slice(imgStart + 2, altEnd);
-        if (alt.includes("]") || alt.includes("\n")) {
-            result += cleaned.slice(idx, imgStart + 2);
-            idx = imgStart + 2;
+        // Skip fenced code blocks ```...```
+        if (cleaned.startsWith("```", idx)) {
+            const closeFence = cleaned.indexOf("```", idx + 3);
+            if (closeFence === -1) {
+                result += cleaned.slice(idx);
+                break;
+            }
+            result += cleaned.slice(idx, closeFence + 3);
+            idx = closeFence + 3;
             continue;
         }
-        let p = altEnd + 2;
-        let depth = 1;
-        while (p < cleaned.length && depth > 0) {
-            if (cleaned[p] === "\\") {
-                p += 2;
+        // Skip inline code spans `...`
+        if (cleaned[idx] === "`") {
+            const closeTick = cleaned.indexOf("`", idx + 1);
+            if (closeTick !== -1) {
+                result += cleaned.slice(idx, closeTick + 1);
+                idx = closeTick + 1;
                 continue;
             }
-            if (cleaned[p] === "(") depth++;
-            else if (cleaned[p] === ")") depth--;
-            p++;
         }
-        if (depth !== 0) {
-            result += cleaned.slice(idx);
-            break;
-        }
-        result += cleaned.slice(idx, imgStart);
-        const rawUrl = cleaned.slice(altEnd + 2, p - 1);
-        let cleanUrl = rawUrl.trim().replace(/ /g, '%20');
-        // Reject explicit unsafe schemes (e.g., javascript:, data:, vbscript:) before relative path normalization
-        const schemeMatch = cleanUrl.replace(/[\u0000-\u0020\u007f]+/g, '').match(/^([a-z][a-z0-9+.-]*):/i);
-        if (schemeMatch) {
-            cleanUrl = sanitizeUrl(cleanUrl);
-        } else if (cleanUrl.startsWith('//') || cleanUrl.startsWith('/\\')) {
-            cleanUrl = '';
-        } else if (!cleanUrl.startsWith('/storage/') && !cleanUrl.startsWith('/static/')) {
-            if (cleanUrl.startsWith('/')) {
-                cleanUrl = cleanUrl.substring(1);
+        if (cleaned.startsWith("![", idx)) {
+            const altEnd = cleaned.indexOf("](", idx + 2);
+            if (altEnd !== -1) {
+                const alt = cleaned.slice(idx + 2, altEnd);
+                if (!alt.includes("]") && !alt.includes("\n")) {
+                    let p = altEnd + 2;
+                    let depth = 1;
+                    while (p < cleaned.length && depth > 0) {
+                        if (cleaned[p] === "\\") {
+                            p += 2;
+                            continue;
+                        }
+                        if (cleaned[p] === "(") depth++;
+                        else if (cleaned[p] === ")") depth--;
+                        p++;
+                    }
+                    if (depth === 0) {
+                        const rawUrl = cleaned.slice(altEnd + 2, p - 1);
+                        let cleanUrl = rawUrl.trim().replace(/ /g, '%20');
+                        const schemeMatch = cleanUrl.replace(/[\u0000-\u0020\u007f]+/g, '').match(/^([a-z][a-z0-9+.-]*):/i);
+                        if (schemeMatch) {
+                            cleanUrl = sanitizeUrl(cleanUrl);
+                        } else if (cleanUrl.startsWith('//') || cleanUrl.startsWith('/\\')) {
+                            cleanUrl = '';
+                        } else if (!cleanUrl.startsWith('/storage/') && !cleanUrl.startsWith('/static/')) {
+                            if (cleanUrl.startsWith('/')) {
+                                cleanUrl = cleanUrl.substring(1);
+                            }
+                            cleanUrl = sanitizeUrl('/storage/' + cleanUrl);
+                        } else {
+                            cleanUrl = sanitizeUrl(cleanUrl);
+                        }
+                        if (cleanUrl) {
+                            result += `![${alt}](${cleanUrl})`;
+                        }
+                        idx = p;
+                        continue;
+                    }
+                }
             }
-            cleanUrl = sanitizeUrl('/storage/' + cleanUrl);
-        } else {
-            cleanUrl = sanitizeUrl(cleanUrl);
         }
-        if (cleanUrl) {
-            result += `![${alt}](${cleanUrl})`;
-        }
-        idx = p;
+        result += cleaned[idx];
+        idx++;
     }
     return result;
 }
@@ -2346,6 +2465,10 @@ function openImageModal(src, alt) {
     const caption = document.getElementById("image-modal-caption");
     if (!modal || !img) return;
 
+    if (_imageModalHideTimer) {
+        clearTimeout(_imageModalHideTimer);
+        _imageModalHideTimer = null;
+    }
     img.src = safeSrc;
     caption.textContent = alt || "Keyframe Image";
     modal.classList.remove("hidden");
@@ -2357,9 +2480,11 @@ function openImageModal(src, alt) {
 function closeImageModal() {
     const modal = document.getElementById("image-modal");
     if (!modal) return;
+    if (_imageModalHideTimer) clearTimeout(_imageModalHideTimer);
     modal.classList.add("opacity-0");
-    setTimeout(() => {
+    _imageModalHideTimer = setTimeout(() => {
         modal.classList.add("hidden");
+        _imageModalHideTimer = null;
     }, 300);
 }
 
@@ -2814,6 +2939,10 @@ async function updateKnowledgeGraphBadge(conversationId = null) {
 async function openKnowledgeGraphModal() {
     const modal = document.getElementById("kg-modal");
     if (!modal) return;
+    if (_kgModalHideTimer) {
+        clearTimeout(_kgModalHideTimer);
+        _kgModalHideTimer = null;
+    }
 
     modal.classList.remove("hidden");
     requestAnimationFrame(() => {
@@ -2833,10 +2962,12 @@ function closeKnowledgeGraphModal() {
     const modal = document.getElementById("kg-modal");
     if (!modal) return;
 
+    if (_kgModalHideTimer) clearTimeout(_kgModalHideTimer);
     closeKgInspector();
     modal.classList.add("opacity-0");
-    setTimeout(() => {
+    _kgModalHideTimer = setTimeout(() => {
         modal.classList.add("hidden");
+        _kgModalHideTimer = null;
     }, 300);
 }
 
@@ -2869,6 +3000,8 @@ async function loadAndRenderGraph() {
 
     if (spinner) spinner.classList.remove("hidden");
     if (emptyState) emptyState.classList.add("hidden");
+    const searchInput = document.getElementById("kg-search-input");
+    if (searchInput) searchInput.value = "";
     closeKgInspector();
 
     try {

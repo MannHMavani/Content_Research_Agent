@@ -51,8 +51,9 @@ async def generate_conversation_title(user_message: str) -> str:
         response = await asyncio.wait_for(llm.ainvoke(messages), timeout=2.5)
         raw_title = response.content if hasattr(response, "content") else str(response)
 
-        # Strip reasoning <think> blocks, markdown formatting, quotes, or trailing periods
-        raw_title = re.sub(r'<think>.*?</think>', '', str(raw_title or ''), flags=re.DOTALL).strip()
+        # Strip reasoning <think> blocks (case-insensitive & unclosed), markdown formatting, quotes, or trailing periods
+        raw_title = re.sub(r'<think>.*?</think>', '', str(raw_title or ''), flags=re.DOTALL | re.IGNORECASE)
+        raw_title = re.sub(r'<think>.*$', '', raw_title, flags=re.DOTALL | re.IGNORECASE).strip()
         cleaned = re.sub(r'["\'`*_#]', '', raw_title).strip()
         cleaned = re.sub(r'^(Title|Topic|Subject):\s*', '', cleaned, flags=re.IGNORECASE).strip()
         cleaned = re.sub(r'\.+$', '', cleaned).strip()

@@ -340,6 +340,19 @@ async def process_document(
                 await delete_documents_by_ids(inserted_ids, workspace_id)
             except Exception:
                 logger.exception("Failed to roll back Postgres documents %s for workspace %s", inserted_ids, workspace_id)
+        # Clean up uploaded file and any extracted video frames so rollback leaves no orphans on disk
+        for split in splits:
+            fp = (split.metadata or {}).get("frame_path")
+            if isinstance(fp, str) and fp and os.path.exists(fp):
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
         raise
         
     # 5. Extract and Store Knowledge Graph triplets (GraphRAG)
@@ -397,13 +410,11 @@ async def reset_database(workspace_id: int, conversation_id: int | None = None):
     )
 
     if conversation_id is not None:
-        orphaned_sources, orphaned_file_targets = await delete_conversation_documents_only(
+        _orphaned_sources, orphaned_file_targets = await delete_conversation_documents_only(
             conversation_id=conversation_id,
             workspace_id=workspace_id,
         )
-        if orphaned_sources:
-            from backend.database.vector_db import delete_vector_store_sources
-            await asyncio.to_thread(delete_vector_store_sources, orphaned_sources, workspace_id=workspace_id)
+        # delete_conversation_documents_only already deleted orphaned Chroma vectors BEFORE committing Postgres!
         for raw_path in orphaned_file_targets:
             resolved_info = _resolve_workspace_deletable_path(raw_path, workspace_id)
             if resolved_info is None:
@@ -416,6 +427,18 @@ async def reset_database(workspace_id: int, conversation_id: int | None = None):
                 continue
             try:
                 os.remove(resolved_path)
+                if is_scoped:
+                    for ws_root in (get_workspace_upload_dir(workspace_id), get_workspace_frames_dir(workspace_id)):
+                        real_ws_dir = os.path.realpath(ws_root)
+                        slot_dir = os.path.realpath(os.path.dirname(resolved_path))
+                        if (
+                            os.path.commonpath([real_ws_dir, slot_dir]) == real_ws_dir
+                            and slot_dir != real_ws_dir
+                            and os.path.isdir(slot_dir)
+                            and not os.listdir(slot_dir)
+                        ):
+                            os.rmdir(slot_dir)
+                            break
             except FileNotFoundError:
                 pass
             except OSError:
@@ -522,6 +545,8 @@ async def process_document_background(
     finally:
         if on_complete is not None:
             try:
-                on_complete()
+                res = on_complete()
+                if asyncio.iscoroutine(res):
+                    await res
             except Exception:
-                pass
+                logger.exception("on_complete callback failed for task %s", task_id)

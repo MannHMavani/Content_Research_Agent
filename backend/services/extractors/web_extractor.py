@@ -19,16 +19,28 @@ ALLOWED_CONTENT_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
 MAX_HTML_BYTES = 10 * 1024 * 1024
 
 
+def _normalize_ascii_host(hostname: str) -> str:
+    raw = (hostname or "").strip().lower().rstrip(".")
+    if not raw:
+        return ""
+    try:
+        return raw.encode("idna").decode("ascii")
+    except Exception:
+        return raw
+
+
 class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
-    """Connects directly to pre-validated IPs so httpx never re-resolves DNS (prevents DNS rebinding)."""
+    """Connects directly to pre-validated IPs so httpx never re-resolves DNS (prevents DNS rebinding, incl. IDNs)."""
 
     def __init__(self, hostname: str, validated_ips: list[str], inner: httpcore.AsyncNetworkBackend | None = None):
-        self._hostname = hostname.lower()
+        self._hostname_variants = {hostname.lower().rstrip("."), _normalize_ascii_host(hostname)}
         self._validated_ips = validated_ips
         self._inner = inner or httpcore.AnyIOBackend()
 
     async def connect_tcp(self, host: str, port: int, timeout=None, local_address=None, socket_options=None):
-        if host.lower() == self._hostname and self._validated_ips:
+        host_norm = host.lower().rstrip(".")
+        host_ascii = _normalize_ascii_host(host)
+        if (host_norm in self._hostname_variants or host_ascii in self._hostname_variants) and self._validated_ips:
             last_exc = None
             for ip in self._validated_ips:
                 try:

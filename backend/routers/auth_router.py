@@ -138,6 +138,9 @@ async def callback(
             last_name=workos_user.last_name
         )
         workspace = await get_user_workspace(db_user.id)
+        if not workspace:
+            logger.error("User %s has no workspace after get_or_create_user", db_user.id)
+            raise HTTPException(status_code=500, detail="Workspace initialization failed.")
 
         # Create JWT token for our session
         user_data = {
@@ -146,7 +149,7 @@ async def callback(
             "email": db_user.email,
             "first_name": db_user.first_name,
             "last_name": db_user.last_name,
-            "workspace_id": workspace.id if workspace else None,
+            "workspace_id": workspace.id,
             "workos_session_id": session_id,  # Stored to allow proper session revocation
         }
         token = create_jwt_token(user_data)

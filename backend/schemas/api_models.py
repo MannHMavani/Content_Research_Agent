@@ -34,6 +34,10 @@ class StandardResponse(BaseModel):
     error: Optional[Any] = None
 
 
+MAX_CHAT_MESSAGE_CHARS = 16_000
+VALID_CHAT_MODES = {"chat", "qa", "summarize", "compare", "extract", "insight", "deep_research"}
+
+
 class ChatRequest(BaseModel):
     """
     Input schema for the chat and research tool endpoints.
@@ -53,7 +57,21 @@ class ChatRequest(BaseModel):
         stripped = (v or "").strip()
         if not stripped:
             raise ValueError("Message cannot be empty or whitespace.")
+        if len(stripped) > MAX_CHAT_MESSAGE_CHARS:
+            raise ValueError(f"Message must be {MAX_CHAT_MESSAGE_CHARS} characters or fewer.")
         return stripped
+
+    @field_validator("mode")
+    @classmethod
+    def _validate_mode(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        normalized = v.strip().lower()
+        if not normalized:
+            return None
+        if normalized not in VALID_CHAT_MODES:
+            raise ValueError(f"Unsupported mode '{v}'.")
+        return normalized
 
 
 class CreateConversationRequest(BaseModel):

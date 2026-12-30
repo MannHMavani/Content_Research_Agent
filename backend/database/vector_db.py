@@ -45,14 +45,14 @@ def get_raw_chroma_client():
 
 def get_vector_store(workspace_id: int = None) -> Chroma:
     """
-    Returns an instance of ChromaDB vector store.
+    Returns an instance of ChromaDB vector store reusing the locked singleton client.
     Uses collection namespaces per workspace.
     """
-    os.makedirs(PERSIST_DIRECTORY, exist_ok=True)
     embeddings = get_embeddings()
+    client = get_raw_chroma_client()
     collection_name = f"workspace_{workspace_id}" if workspace_id is not None else "global_docs"
     return Chroma(
-        persist_directory=PERSIST_DIRECTORY,
+        client=client,
         embedding_function=embeddings,
         collection_name=collection_name
     )
