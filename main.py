@@ -150,17 +150,17 @@ async def favicon():
 async def home():
     """
     Serves the main entry point (index.html) for the frontend application.
-    
+
     This allows the backend to serve the UI directly, making it easy to run
     the full stack locally without a separate Node.js server.
     """
     return FileResponse("frontend/index.html")
-    
+
 
 if __name__ == "__main__":
     """
     Entry point for local development.
-    
+
     Uses Uvicorn as the ASGI server.
     - host="0.0.0.0": Makes the server accessible on the local network.
     - port=8000: Standard FastAPI port.

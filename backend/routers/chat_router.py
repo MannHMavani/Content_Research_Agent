@@ -11,7 +11,7 @@ from backend.schemas.api_models import (
 from backend.utils.responses import success_response
 from backend.agent.workflow import research_agent
 from backend.database.database import (
-    create_conversation, get_conversations, add_message, get_messages, 
+    create_conversation, get_conversations, add_message, get_messages,
     verify_conversation_owner, delete_conversation, rename_conversation,
     get_knowledge_graph_data
 )
@@ -28,7 +28,7 @@ _ERROR_GENERATION_PREFIXES = (
 )
 
 router = APIRouter(
-    prefix="/tools", 
+    prefix="/tools",
     tags=["Research Tools"]
 )
 
@@ -83,12 +83,12 @@ async def run_agent(message: str, force_mode: str = None, conversation_id: int =
                     history_msgs.append(AIMessage(content=msg["content"]))
 
         initial_state = {
-            "question": message, 
-            "messages": history_msgs, 
+            "question": message,
+            "messages": history_msgs,
             "conversation_id": conversation_id if conversation_id is not None else 0,
             "workspace_id": workspace_id if workspace_id is not None else 0
         }
-        
+
         # Pass explicit mode via state so router_node honors it without mutating the user's message
         if force_mode and force_mode != "chat":
             initial_state["forced_mode"] = force_mode
@@ -99,7 +99,7 @@ async def run_agent(message: str, force_mode: str = None, conversation_id: int =
         # Make sure to run agent asynchronously
         result = await research_agent.ainvoke(initial_state)
         generation = result.get("generation", "")
-        
+
         # Save to DB only when conversation is valid and generation is not a synthetic error string
         new_title = None
         if conversation_id is not None and generation and not _is_error_generation(generation):
@@ -175,7 +175,7 @@ async def get_graph(
     if conversation_id is not None:
         if not await verify_conversation_owner(conversation_id, workspace_id):
             raise HTTPException(status_code=403, detail="Access denied to this conversation.")
-    
+
     graph_data = await get_knowledge_graph_data(workspace_id=workspace_id, conversation_id=conversation_id)
     return success_response(message="Knowledge graph fetched", data=graph_data)
 
@@ -188,7 +188,7 @@ async def websocket_chat(websocket: WebSocket, user_payload: dict = Depends(get_
     except ValueError:
         await websocket.close(code=4001, reason="Workspace identity missing")
         return
-    
+
     try:
         while True:
             # Expecting message JSON format: {"message": "...", "conversation_id": ...}
@@ -343,9 +343,9 @@ async def auto_chat(request: ChatRequest, current_user: dict = Depends(get_curre
     if request.conversation_id is not None and not await verify_conversation_owner(request.conversation_id, workspace_id):
         raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     return await run_agent(
-        request.message, 
-        force_mode=request.mode, 
-        conversation_id=request.conversation_id, 
+        request.message,
+        force_mode=request.mode,
+        conversation_id=request.conversation_id,
         workspace_id=workspace_id
     )
 

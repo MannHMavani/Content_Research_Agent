@@ -27,16 +27,16 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
     Ingests a video file, extracts mono audio and transcribes it via Whisper,
     extracts visual keyframes every 10 seconds and captions them via local BLIP,
     and returns a combined list of search-indexable chunk dicts.
-    
+
     Returns:
         List of dicts, each with 'content' (str) and 'metadata' (dict).
     """
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Video file not found: {file_path}")
-        
+
     filename = os.path.basename(file_path)
     file_size_kb = round(os.path.getsize(file_path) / 1024, 2)
-    
+
     # 1. Setup paths inside the persistent storage
     temp_dir = os.path.join(settings.STORAGE_DIR, "temp")
     if workspace_id is not None:
@@ -47,14 +47,14 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
         ws_segment = ""
     os.makedirs(temp_dir, exist_ok=True)
     os.makedirs(frames_dir, exist_ok=True)
-    
+
     base_name_no_ext = os.path.splitext(filename)[0]
     temp_audio_filename = f"{base_name_no_ext}_{uuid.uuid4().hex[:8]}_mono.wav"
     temp_audio_path = os.path.join(temp_dir, temp_audio_filename)
     ffmpeg_path = get_ffmpeg_path()
-    
+
     chunks = []
-    
+
     # 2. Extract audio track using FFmpeg (Mono 16kHz WAV is fast and perfect for Whisper)
     try:
         print(f"Extracting audio from video: {filename}...")
@@ -73,10 +73,10 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
             check=True,
             timeout=FFMPEG_TIMEOUT_SECONDS,
         )
-        
+
         # Transcribe using our audio processor
         audio_chunks = process_audio_file(temp_audio_path)
-        
+
         # Rewrite the metadata to reference the original video
         for chunk in audio_chunks:
             chunk["metadata"]["source"] = file_path
@@ -86,12 +86,12 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
                 f"Audio Transcription ({temp_audio_filename})",
                 f"Video Transcription ({filename})",
             )
-        
+
         chunks.extend(audio_chunks)
-            
+
     except Exception as e:
         print(f"Failed to extract/transcribe audio track for video {filename}: {e}")
-        
+
     # Cleanup temp audio file
     if os.path.exists(temp_audio_path):
         try:
@@ -129,7 +129,7 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
         # 4. Describe extracted keyframes concurrently (escape glob metacharacters in filename)
         escaped_base = glob.escape(base_name_no_ext)
         extracted_frames = sorted(glob.glob(os.path.join(slot_dir, f"{escaped_base}_frame_*.jpg")))[:3]
-        
+
         import concurrent.futures
         from urllib.parse import quote
 
@@ -137,7 +137,7 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
             idx, frame_path = frame_data
             seconds = idx * 10
             timestamp_str = format_timestamp(seconds)
-            
+
             try:
                 logger.info("Captioning frame %s (%s)...", idx + 1, timestamp_str)
                 caption = caption_image_with_vision(frame_path)
@@ -145,14 +145,14 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
                 logger.warning("Vision API fallback on frame %s (%s). Using OCR...", frame_path, e)
                 from backend.services.multimodal.image_processor import extract_text_via_local_ocr
                 caption = extract_text_via_local_ocr(frame_path)
-                
+
             relative_frame_url = f"/storage/extracted_frames/{frame_ws_segment}{quote(os.path.basename(frame_path))}"
             content_text = (
                 f"Video Visual Frame ({filename}) at [{timestamp_str}]:\n"
                 f"Frame Image URL: {relative_frame_url}\n"
                 f"Visual Scene Description: \"{caption}\""
             )
-            
+
             return {
                 "content": content_text,
                 "metadata": {
@@ -174,7 +174,7 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
                 chunks.extend(frame_chunks)
         elif workspace_id is not None and os.path.isdir(slot_dir) and not os.listdir(slot_dir):
             os.rmdir(slot_dir)
-            
+
     except Exception as e:
         logger.warning("Failed to extract/caption visual keyframes for video %s: %s", filename, e)
         if workspace_id is not None and os.path.isdir(slot_dir) and not os.listdir(slot_dir):
@@ -182,7 +182,7 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
                 os.rmdir(slot_dir)
             except OSError:
                 pass
-        
+
     # If both failed, ensure at least a base document index is created
     if not chunks:
         chunks.append({
@@ -196,6 +196,6 @@ def process_video_file(file_path: str, workspace_id: int | None = None) -> list:
                 "file_size_kb": file_size_kb
             }
         })
-        
+
     print(f"Video {filename} processed into {len(chunks)} multimodal chunks.")
     return chunks

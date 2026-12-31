@@ -73,7 +73,7 @@ class HybridRetriever(BaseRetriever):
         except RuntimeError:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-        
+
         if loop.is_running():
             # Run in executor to avoid event loop conflicts
             import concurrent.futures

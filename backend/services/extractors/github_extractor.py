@@ -3,6 +3,7 @@ import os
 import re
 import time
 import base64
+from urllib.parse import quote, urlparse
 import httpx
 from fastapi import HTTPException
 from backend.config.settings import settings
@@ -10,8 +11,6 @@ from backend.utils.file_paths import allocate_workspace_upload_path, sanitize_fi
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 logger = logging.getLogger(__name__)
-
-from urllib.parse import quote, urlparse
 
 
 def parse_github_repo(url: str) -> tuple[str, str]:
@@ -60,7 +59,7 @@ async def extract_github_repo_docs(url: str, workspace_id: int | None = None) ->
                 raise HTTPException(status_code=429, detail="GitHub API rate limit exceeded. Please try again later.")
             elif repo_resp.status_code >= 400:
                 raise HTTPException(status_code=400, detail=f"GitHub API error: HTTP {repo_resp.status_code}")
-            
+
             repo_info = repo_resp.json()
         except HTTPException:
             raise

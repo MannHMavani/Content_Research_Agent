@@ -10,7 +10,7 @@ class PasteRequest(BaseModel):
 
     Attributes:
         text (str): The raw content string to be processed and embedded.
-        filename (str): An optional identifier for the content. 
+        filename (str): An optional identifier for the content.
                         Defaults to "pasted_content" if not provided.
     """
     text: str
@@ -21,7 +21,7 @@ class PasteRequest(BaseModel):
 class StandardResponse(BaseModel):
     """
     Standardized API response model for both success and error payloads.
-    
+
     Attributes:
         status (int): HTTP status code.
         message (str): A human-readable status message for the UI.

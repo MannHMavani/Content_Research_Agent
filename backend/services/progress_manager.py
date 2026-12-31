@@ -9,7 +9,7 @@ class IngestionProgressManager:
     """
     Thread-safe, in-memory asynchronous publish-subscribe hub for real-time
     ingestion progress events (Server-Sent Events).
-    
+
     Zero database schema modifications required: all live progress updates
     and subscriber queues run purely in-memory with automatic TTL pruning.
     """

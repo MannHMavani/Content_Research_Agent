@@ -46,7 +46,7 @@ def caption_image_with_gemini(image_path: str) -> str:
                 for chunk in response_stream:
                     if chunk and chunk.text:
                         collected_text.append(chunk.text)
-                
+
                 full_text = "".join(collected_text).strip()
                 if full_text:
                     return full_text
@@ -95,15 +95,15 @@ def process_image_file(file_path: str) -> list:
     """
     Ingests an image, extracts metadata, generates a visual caption using Google Gemini / Groq Vision,
     and returns a list of chunk dicts ready to be indexed.
-    
+
     Returns:
         List of dicts, each having 'content' (str) and 'metadata' (dict).
     """
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Image file not found: {file_path}")
-        
+
     filename = os.path.basename(file_path)
-    
+
     # 1. Extract metadata and fail fast on corrupt / non-image files
     try:
         with Image.open(file_path) as img:
@@ -112,19 +112,19 @@ def process_image_file(file_path: str) -> list:
             mode = img.mode
     except Exception as e:
         raise ValueError(f"Invalid or corrupted image file '{filename}': {e}") from e
-        
+
     file_size_kb = round(os.path.getsize(file_path) / 1024, 2)
-    
+
     # 2. Run Multi-Tier Vision Captioning
     description = caption_image_with_vision(file_path)
-        
+
     # 3. Format detailed content text for search indexing
     content_text = (
         f"Image Analysis File: {filename}\n"
         f"Visual Description: {description}\n"
         f"Format: {img_format} ({mode}), Dimensions: {width}x{height} pixels, Size: {file_size_kb} KB.\n"
     )
-    
+
     # 4. Construct chunk
     doc_chunk = {
         "content": content_text,
@@ -139,5 +139,5 @@ def process_image_file(file_path: str) -> list:
             "vqa_analysis": description
         }
     }
-    
+
     return [doc_chunk]

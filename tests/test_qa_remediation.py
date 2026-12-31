@@ -1,9 +1,7 @@
-import asyncio
 import json
-import math
 import subprocess
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import jwt
 import pytest
@@ -13,11 +11,10 @@ from langchain_core.messages import AIMessage, HumanMessage
 import main as app_main
 from backend.agent import nodes
 from backend.config.settings import settings
-from backend.routers import auth_router, chat_router, ingestion_router
-from backend.services import auto_titling, deduplication, ingestion
+from backend.routers import chat_router, ingestion_router
+from backend.services import auto_titling, deduplication
 from backend.services.extractors import github_extractor, youtube_extractor
 from backend.services.multimodal import audio_processor, image_processor
-from backend.services.progress_manager import IngestionProgressManager
 from backend.utils.dependencies import get_current_user, parse_workspace_id
 
 ROOT = Path(__file__).resolve().parents[1]

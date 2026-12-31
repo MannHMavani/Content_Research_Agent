@@ -357,6 +357,7 @@ def test_video_processor_emits_workspace_scoped_frame_url(isolated_storage, monk
                 f.write(b"fake-jpg")
         return MagicMock(returncode=0)
 
+    monkeypatch.setattr(video_processor, "get_ffmpeg_path", lambda: "/usr/bin/ffmpeg")
     monkeypatch.setattr(video_processor.subprocess, "run", fake_run)
     monkeypatch.setattr(video_processor, "process_audio_file", lambda _p: [])
     monkeypatch.setattr(video_processor, "caption_image_with_vision", lambda _p: "A slide")

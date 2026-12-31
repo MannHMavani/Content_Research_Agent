@@ -1,16 +1,8 @@
 from typing import Literal
 from langgraph.graph import StateGraph, END
 from backend.models.state import AgentState
-from backend.database.retriever import get_retriever
-from backend.agent.tools import (
-    summarizer_chain, qa_chain, comparator_chain, 
-    extractor_chain, insight_chain
-)
-from backend.services.llm import get_llm
-from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import JsonOutputParser
 from backend.agent.nodes import (
-    router_node, retrieve_node, summarize_node, 
+    router_node, retrieve_node, summarize_node,
     compare_node, extract_node, insight_node, qa_node,
     evaluate_context_node, web_search_node,
     query_decomposer_node, parallel_investigator_node,
@@ -20,14 +12,14 @@ from backend.agent.nodes import (
 def build_graph():
     """
     Initializes and compiles the LangGraph state machine for the research agent.
-    
+
     This function defines the computational graph by:
     1. Registering nodes for retrieval, routing, specialized single-turn tools,
        and autonomous iterative multi-hop deep research.
     2. Establishing entry retrieval flow and adaptive web search evaluation.
     3. Implementing conditional branching for single-turn vs deep research workflows.
     4. Managing the multi-hop reflection loop (decomposer -> investigator -> gap reflection -> synthesizer).
-    
+
     Returns:
         CompiledGraph: A compiled LangGraph instance ready to invoke with an AgentState.
     """
@@ -72,7 +64,7 @@ def build_graph():
             "router": "router"
         }
     )
-    
+
     # After web search completes, it goes to the router node
     workflow.add_edge("web_search", "router")
 
@@ -89,7 +81,7 @@ def build_graph():
         if category in ["summarize", "compare", "extract", "insight", "qa"]:
             return category
         return "qa"  # Default fallback
-    
+
     # --- Routing Configuration ---
     workflow.add_conditional_edges(
         "router",
