@@ -9,7 +9,7 @@ class IngestionProgressManager:
     """
     Thread-safe, in-memory asynchronous publish-subscribe hub for real-time
     ingestion progress events (Server-Sent Events).
-    
+
     Zero database schema modifications required: all live progress updates
     and subscriber queues run purely in-memory with automatic TTL pruning.
     """
@@ -51,9 +51,28 @@ class IngestionProgressManager:
             except Exception as e:
                 logger.debug(f"Failed to deliver progress event to subscriber for task {task_id}: {e}")
 
-        # Clean up stale completed tasks if dictionary grows
+        # Prune stale tasks inline under the lock (bounded, no orphaned tasks)
         if len(self._latest_states) > 100:
-            asyncio.create_task(self._prune_stale_tasks())
+            now = time.time()
+            async with self._lock:
+                stale_keys = [
+                    tid for tid, state in self._latest_states.items()
+                    if (
+                        (state.get("status") in ("COMPLETED", "FAILED") and now - state.get("timestamp", 0) > 900)
+                        or (now - state.get("timestamp", 0) > 3600)
+                    )
+                ]
+                for tid in stale_keys:
+                    del self._latest_states[tid]
+                if len(self._latest_states) > 500:
+                    sorted_by_ts = sorted(
+                        (
+                            (state.get("timestamp", 0), tid)
+                            for tid, state in self._latest_states.items()
+                        )
+                    )
+                    for _, tid in sorted_by_ts[: len(self._latest_states) - 500]:
+                        del self._latest_states[tid]
 
     async def subscribe(self, task_id: int) -> AsyncGenerator[Dict[str, Any], None]:
         """
@@ -68,22 +87,28 @@ class IngestionProgressManager:
             self._subscribers[task_id].add(queue)
             initial_state = self._latest_states.get(task_id)
 
-        # Send latest known state immediately if available
-        if initial_state:
-            yield initial_state
-            if initial_state.get("status") in ("COMPLETED", "FAILED"):
-                await self._unsubscribe(task_id, queue)
-                return
-
+        max_idle_heartbeats = 24  # ~6 minutes max idle stream before clean close
+        idle_heartbeats = 0
         try:
+            # Send latest known state immediately if available (inside try/finally so disconnect unsubscribes)
+            if initial_state:
+                yield initial_state
+                if initial_state.get("status") in ("COMPLETED", "FAILED"):
+                    return
+
             while True:
                 try:
                     # 15s timeout yields heartbeat to keep SSE connection alive through proxies
                     event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    idle_heartbeats = 0
                     yield event
                     if event.get("status") in ("COMPLETED", "FAILED"):
                         break
                 except asyncio.TimeoutError:
+                    idle_heartbeats += 1
+                    if idle_heartbeats >= max_idle_heartbeats:
+                        logger.info("Closing idle SSE subscription for task %s after %s heartbeats", task_id, idle_heartbeats)
+                        break
                     # Yield heartbeat event
                     yield {"task_id": task_id, "stage": "HEARTBEAT", "progress": -1, "message": "ping", "status": "HEARTBEAT"}
         finally:
@@ -101,17 +126,6 @@ class IngestionProgressManager:
         """Returns the most recent progress event for a task if cached."""
         async with self._lock:
             return self._latest_states.get(task_id)
-
-    async def _prune_stale_tasks(self) -> None:
-        """Prunes cached task states older than 15 minutes."""
-        now = time.time()
-        async with self._lock:
-            stale_keys = [
-                tid for tid, state in self._latest_states.items()
-                if now - state.get("timestamp", 0) > 900
-            ]
-            for tid in stale_keys:
-                del self._latest_states[tid]
 
 # Global singleton instance
 progress_manager = IngestionProgressManager()

@@ -146,12 +146,12 @@
 
         .prose table {
             width: 100%;
-            min-width: 720px; /* Guarantees columns never crush into vertical slivers */
+            min-width: 100%; /* Fit chat bubble width; scroll only when content truly exceeds it */
             border-collapse: separate;
             border-spacing: 0;
             margin: 0 !important;
-            font-size: 13px;
-            line-height: 1.6;
+            font-size: 12.5px;
+            line-height: 1.55;
             text-align: left;
         }
 
@@ -163,14 +163,15 @@
         }
 
         .prose th {
-            padding: 12px 18px;
-            font-size: 11px;
+            padding: 10px 12px;
+            font-size: 10.5px;
             font-weight: 700;
             text-transform: uppercase;
-            letter-spacing: 0.06em;
+            letter-spacing: 0.05em;
             color: #475569;
             border-bottom: 2px solid #e2e8f0;
-            white-space: nowrap;
+            white-space: normal;
+            overflow-wrap: break-word;
             background: transparent;
         }
         .dark .prose th {
@@ -179,12 +180,13 @@
         }
 
         .prose td {
-            padding: 14px 18px;
+            padding: 10px 12px;
             vertical-align: top;
             border-bottom: 1px solid #f1f5f9;
             color: #334155;
             background: transparent;
-            min-width: 150px;
+            min-width: 96px;
+            overflow-wrap: break-word;
         }
         .dark .prose td {
             border-bottom: 1px solid rgba(255, 255, 255, 0.04);
@@ -264,6 +266,49 @@
 
         .prose blockquote { border-left: 4px solid #7c3aed; padding-left: 1.25em; color: #475569; font-style: italic; background: rgba(124, 58, 237, 0.04); padding-top: 4px; padding-bottom: 4px; border-radius: 0 8px 8px 0; }
         .dark .prose blockquote { border-left-color: #8b5cf6; color: #94a3b8; background: rgba(139, 92, 246, 0.05); }
+
+        /* Inline media:// playback pill links */
+        .prose a[href^="media://"] {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.125rem 0.6rem;
+            border-radius: 9999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            line-height: 1.4;
+            text-decoration: none;
+            color: #4f46e5;
+            background: rgba(99, 102, 241, 0.1);
+            border: 1px solid rgba(99, 102, 241, 0.25);
+            cursor: pointer;
+            transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+            vertical-align: baseline;
+        }
+        .prose a[href^="media://"]::before {
+            content: "▶";
+            font-size: 0.62rem;
+            line-height: 1;
+            opacity: 0.85;
+        }
+        .prose a[href^="media://"]:hover {
+            color: #4338ca;
+            background: rgba(99, 102, 241, 0.18);
+            border-color: rgba(99, 102, 241, 0.45);
+            box-shadow: 0 2px 10px -2px rgba(99, 102, 241, 0.28);
+            transform: translateY(-0.5px);
+        }
+        .dark .prose a[href^="media://"] {
+            color: #c4b5fd;
+            background: rgba(139, 92, 246, 0.18);
+            border: 1px solid rgba(167, 139, 250, 0.35);
+        }
+        .dark .prose a[href^="media://"]:hover {
+            color: #ede9fe;
+            background: rgba(139, 92, 246, 0.3);
+            border-color: rgba(167, 139, 250, 0.6);
+            box-shadow: 0 2px 12px -2px rgba(139, 92, 246, 0.4);
+        }
 
         /* ============================================================ */
         /* INLINE CODE & CODE BLOCKS (Clean, Elegant Badges)            */
@@ -537,6 +582,11 @@
 <body class="bg-slate-50 dark:bg-slateDark-950 text-slate-800 dark:text-gray-200 h-screen flex antialiased overflow-hidden font-sans relative transition-colors duration-300">
     <!-- Login Overlay - Premium Split Layout -->
     <div id="login-overlay" class="fixed inset-0 z-50 flex" style="font-family: 'Plus Jakarta Sans', sans-serif;">
+        <!-- Theme toggle reachable on login screen -->
+        <button id="login-theme-toggle" type="button" aria-label="Toggle dark or light theme" class="absolute top-6 right-6 z-40 w-9 h-9 rounded-xl bg-white/80 dark:bg-slate-800/80 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm backdrop-blur-md">
+            <span id="login-theme-dark-icon" class="material-symbols-rounded text-lg hidden">dark_mode</span>
+            <span id="login-theme-light-icon" class="material-symbols-rounded text-lg hidden">light_mode</span>
+        </button>
         
         <!-- LEFT PANEL: High-Tech Branding & Live Interactive Preview -->
         <div class="hidden lg:flex flex-col justify-between w-[55%] relative overflow-hidden" style="background: radial-gradient(circle at 20% 20%, #1e1b4b 0%, #0f172a 50%, #020617 100%);">
@@ -618,16 +668,16 @@
                 </div>
             </div>
 
-            <!-- Bottom Compliance Footer -->
+            <!-- Bottom Security Footer -->
             <div class="relative z-10 p-10 pt-4 flex items-center justify-between border-t border-white/5">
                 <div class="flex items-center gap-2 text-xs text-slate-400">
                     <span class="material-symbols-rounded text-sm text-emerald-400">verified</span>
-                    <span>Enterprise Security Certified</span>
+                    <span>WorkOS SSO Authentication</span>
                 </div>
                 <div class="flex items-center gap-4 text-[11px] text-slate-500">
-                    <span>256-Bit Encryption</span>
+                    <span>Workspace-Isolated Storage</span>
                     <span>•</span>
-                    <span>SOC 2 Compliant</span>
+                    <span>HttpOnly JWT Sessions</span>
                 </div>
             </div>
         </div>
@@ -647,7 +697,7 @@
                     <div style="width:40px;height:40px;background:linear-gradient(135deg,#6366f1,#8b5cf6,#d946ef);border-radius:12px;display:flex;align-items:center;justify-content:center;box-shadow:0 0 20px rgba(139,92,246,0.3);">
                         <span class="material-symbols-rounded text-white" style="font-size:20px;">explore</span>
                     </div>
-                    <span style="font-family:'Outfit',sans-serif;font-weight:800;font-size:18px;color:#0f172a;" class="dark:text-white">Content Research Agent</span>
+                    <span style="font-family:'Outfit',sans-serif;font-weight:800;font-size:18px;" class="text-slate-900 dark:text-white">Content Research Agent</span>
                 </div>
 
                 <!-- Main Login Card Container -->
@@ -665,10 +715,10 @@
                     </div>
 
                     <!-- Heading -->
-                    <h2 style="font-family:'Outfit',sans-serif;font-size:28px;font-weight:800;color:#0f172a;letter-spacing:-0.5px;margin-bottom:8px;" class="dark:text-white">
+                    <h2 style="font-family:'Outfit',sans-serif;font-size:28px;font-weight:800;letter-spacing:-0.5px;margin-bottom:8px;" class="text-slate-900 dark:text-white">
                         Welcome back
                     </h2>
-                    <p style="color:#64748b;font-size:14px;margin-bottom:32px;line-height:1.6;" class="dark:text-slate-400">
+                    <p style="font-size:14px;margin-bottom:32px;line-height:1.6;" class="text-slate-500 dark:text-slate-400">
                         Sign in to continue to your research workspace. Your session is protected with end-to-end encryption.
                     </p>
 
@@ -688,7 +738,7 @@
                             <div class="w-7 h-7 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-100 dark:border-indigo-800/40 flex items-center justify-center flex-shrink-0 text-indigo-600 dark:text-indigo-400">
                                 <span class="material-symbols-rounded text-sm">shield</span>
                             </div>
-                            <span>Protected by Enterprise Security Standards</span>
+                            <span>Workspace-Isolated Storage &amp; Session Auth</span>
                         </div>
                         <div class="flex items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
                             <div class="w-7 h-7 rounded-lg bg-purple-50 dark:bg-purple-950/50 border border-purple-100 dark:border-purple-800/40 flex items-center justify-center flex-shrink-0 text-purple-600 dark:text-purple-400">
@@ -699,7 +749,7 @@
                     </div>
 
                     <!-- Footer -->
-                    <p style="color:#94a3b8;font-size:11px;text-align:center;margin-top:28px;line-height:1.6;" class="dark:text-slate-500">
+                    <p style="font-size:11px;text-align:center;margin-top:28px;line-height:1.6;" class="text-slate-400 dark:text-slate-500">
                         By continuing, you agree to our Terms of Service & Privacy Policy.
                     </p>
                 </div>
@@ -707,7 +757,7 @@
         </div>
 
         <!-- Central Elegant AI Core Animation -->
-        <div class="hidden lg:flex absolute top-1/2 left-[42%] -translate-x-1/2 -translate-y-1/2 z-30 pointer-events-none items-center justify-center">
+        <div class="hidden lg:flex absolute top-1/2 left-[40%] -translate-x-1/2 -translate-y-1/2 z-30 pointer-events-none items-center justify-center">
             
             <!-- Minimal Vertical Spine / Scanner -->
             <div class="absolute w-[1px] h-[1000px] bg-gradient-to-b from-transparent via-brand-500/20 to-transparent">
@@ -742,7 +792,7 @@
                     </div>
                 </div>
 
-                <div class="absolute top-0 -right-32 animate-[float_6s_ease-in-out_infinite_1.5s]">
+                <div class="absolute top-0 left-[calc(50%+94px)] animate-[float_6s_ease-in-out_infinite_1.5s]">
                     <div class="flex items-center gap-3 px-5 py-2.5 bg-white/80 dark:bg-slate-900/80 backdrop-blur-xl rounded-full border border-slate-200 dark:border-white/10 shadow-[0_10px_30px_rgba(167,139,250,0.1)]">
                         <span class="w-2 h-2 rounded-full bg-purple-400 shadow-[0_0_12px_#a78bfa] animate-pulse"></span>
                         <span class="material-symbols-rounded text-purple-500 text-lg">auto_fix_high</span>
@@ -795,7 +845,7 @@
                 </div>
             </div>
             <!-- Mobile Close Button -->
-            <button onclick="toggleSidebar(false)" class="lg:hidden p-2 rounded-lg hover:bg-slate-200/50 dark:hover:bg-white/5 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white transition-all flex items-center justify-center" title="Close Menu">
+            <button onclick="toggleSidebar(false)" aria-label="Close sidebar menu" class="lg:hidden p-2 rounded-lg hover:bg-slate-200/50 dark:hover:bg-white/5 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white transition-all flex items-center justify-center" title="Close Menu">
                 <span class="material-symbols-rounded text-lg">close</span>
             </button>
         </div>
@@ -846,7 +896,7 @@
                 <div id="ingest-panel-file" class="block">
                     <label id="drop-zone" for="file-upload" 
                          class="group block border border-dashed border-slate-300/80 dark:border-white/10 hover:border-indigo-400/60 dark:hover:border-indigo-400/40 rounded-2xl p-4 text-center transition-all duration-300 cursor-pointer bg-white/60 dark:bg-white/[0.02] hover:bg-indigo-50/30 dark:hover:bg-indigo-500/[0.03] shadow-xs">
-                        <input type="file" id="file-upload" class="sr-only">
+                        <input type="file" id="file-upload" multiple class="sr-only">
                         <div class="w-10 h-10 rounded-2xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/80 dark:border-indigo-500/20 group-hover:scale-105 group-hover:bg-indigo-100/80 dark:group-hover:bg-indigo-500/20 flex items-center justify-center mx-auto mb-2 transition-all">
                             <span class="material-symbols-rounded text-xl text-indigo-600 dark:text-indigo-400">cloud_upload</span>
                         </div>
@@ -1045,7 +1095,7 @@
         <header class="h-16 border-b border-slate-200/60 dark:border-white/5 flex items-center justify-between px-6 lg:px-8 z-10 bg-white/20 dark:bg-slateDark-950/20 backdrop-blur-md transition-colors duration-300">
             <div class="flex items-center gap-3">
                 <!-- Mobile Sidebar Trigger -->
-                <button onclick="toggleSidebar(true)" class="lg:hidden p-2 rounded-xl bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/5 text-slate-600 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm" title="Open Menu">
+                <button onclick="toggleSidebar(true)" aria-label="Open sidebar menu" class="lg:hidden p-2 rounded-xl bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/5 text-slate-600 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm" title="Open Menu">
                     <span class="material-symbols-rounded text-lg">menu</span>
                 </button>
                 <span class="text-xs bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 px-2.5 py-1 rounded-full border border-slate-300/30 dark:border-white/5 font-semibold font-display">Workspace</span>
@@ -1062,13 +1112,13 @@
                 <!-- User Profile & Logout -->
                 <div id="user-profile" class="hidden flex items-center gap-2">
                     <span id="user-name" class="text-xs font-semibold text-slate-700 dark:text-slate-300"></span>
-                    <button onclick="logout()" class="w-8 h-8 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 transition-all flex items-center justify-center" title="Logout">
+                    <button onclick="logout()" aria-label="Log out" class="w-8 h-8 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 transition-all flex items-center justify-center" title="Logout">
                         <span class="material-symbols-rounded text-lg">logout</span>
                     </button>
                 </div>
 
                 <!-- Theme Toggle Button -->
-                <button id="theme-toggle" class="w-8 h-8 rounded-lg bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/5 text-slate-500 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm">
+                <button id="theme-toggle" aria-label="Toggle dark or light theme" class="w-8 h-8 rounded-lg bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-white/5 text-slate-500 dark:text-slate-400 hover:text-brand-600 dark:hover:text-white transition-all flex items-center justify-center shadow-sm">
                     <span id="theme-toggle-dark-icon" class="material-symbols-rounded text-lg hidden">dark_mode</span>
                     <span id="theme-toggle-light-icon" class="material-symbols-rounded text-lg hidden">light_mode</span>
                 </button>
@@ -1188,27 +1238,31 @@
         const themeToggleBtn = document.getElementById('theme-toggle');
         const darkIcon = document.getElementById('theme-toggle-dark-icon');
         const lightIcon = document.getElementById('theme-toggle-light-icon');
+        const loginThemeToggleBtn = document.getElementById('login-theme-toggle');
+        const loginDarkIcon = document.getElementById('login-theme-dark-icon');
+        const loginLightIcon = document.getElementById('login-theme-light-icon');
 
-        // Toggle Icons on startup
-        if (document.documentElement.classList.contains('dark')) {
-            lightIcon.classList.remove('hidden');
-        } else {
-            darkIcon.classList.remove('hidden');
+        function syncThemeIcons() {
+            const isDark = document.documentElement.classList.contains('dark');
+            [lightIcon, loginLightIcon].forEach(el => el && el.classList.toggle('hidden', !isDark));
+            [darkIcon, loginDarkIcon].forEach(el => el && el.classList.toggle('hidden', isDark));
         }
 
-        themeToggleBtn.addEventListener('click', function() {
-            // toggle icons
-            darkIcon.classList.toggle('hidden');
-            lightIcon.classList.toggle('hidden');
-
-            if (document.documentElement.classList.contains('dark')) {
-                document.documentElement.classList.remove('dark');
-                localStorage.setItem('color-theme', 'light');
-            } else {
-                document.documentElement.classList.add('dark');
-                localStorage.setItem('color-theme', 'dark');
+        function handleThemeToggle() {
+            const isDark = document.documentElement.classList.contains('dark');
+            document.documentElement.classList.toggle('dark', !isDark);
+            localStorage.setItem('color-theme', isDark ? 'light' : 'dark');
+            syncThemeIcons();
+            if (typeof applyKnowledgeGraphTheme === 'function') {
+                applyKnowledgeGraphTheme();
             }
-        });
+        }
+
+        syncThemeIcons();
+        themeToggleBtn.addEventListener('click', handleThemeToggle);
+        if (loginThemeToggleBtn) {
+            loginThemeToggleBtn.addEventListener('click', handleThemeToggle);
+        }
 
         // Sidebar Drawer toggle utility
         function toggleSidebar(open) {
@@ -1229,11 +1283,33 @@
     <!-- Image Lightbox Modal -->
     <div id="image-modal" onclick="closeImageModal()" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden flex flex-col items-center justify-center p-4 transition-all duration-300 opacity-0 cursor-pointer">
         <div onclick="event.stopPropagation()" class="relative max-w-5xl w-full flex flex-col items-center cursor-default">
-            <button onclick="closeImageModal()" class="absolute -top-12 right-0 text-white/70 hover:text-white p-2 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md transition-all shadow-md">
+            <button onclick="closeImageModal()" aria-label="Close image preview" class="absolute -top-12 right-0 text-white/70 hover:text-white p-2 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md transition-all shadow-md">
                 <span class="material-symbols-rounded block text-xl">close</span>
             </button>
             <img id="image-modal-img" src="" alt="Keyframe image" class="max-h-[82vh] max-w-full rounded-2xl shadow-2xl border border-white/10 object-contain bg-slate-900">
             <p id="image-modal-caption" class="text-slate-200 text-xs font-semibold mt-3 text-center px-4 py-1.5 rounded-full bg-white/10 backdrop-blur-md border border-white/10 shadow-sm"></p>
+        </div>
+    </div>
+
+    <!-- Inline Media Player Modal -->
+    <div id="media-modal" onclick="closeMediaModal()" class="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md hidden flex items-center justify-center p-4 transition-all duration-300 opacity-0 cursor-pointer" role="dialog" aria-modal="true" aria-labelledby="media-modal-title">
+        <div onclick="event.stopPropagation()" class="relative w-full max-w-3xl rounded-3xl bg-white/90 dark:bg-slate-900/90 backdrop-blur-2xl border border-slate-200/80 dark:border-white/10 shadow-2xl overflow-hidden cursor-default">
+            <div class="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200/70 dark:border-white/10 bg-slate-50/70 dark:bg-slate-950/40">
+                <div class="flex items-center gap-2.5 min-w-0">
+                    <div class="w-8 h-8 rounded-xl bg-brand-500/10 border border-brand-500/20 text-brand-600 dark:text-brand-400 flex items-center justify-center shrink-0">
+                        <span class="material-symbols-rounded text-lg">play_circle</span>
+                    </div>
+                    <span id="media-modal-title" class="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">Media Clip</span>
+                    <span id="media-modal-timestamp" class="shrink-0 px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20">0:00</span>
+                </div>
+                <button type="button" onclick="closeMediaModal()" class="w-8 h-8 rounded-xl bg-slate-200/60 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 flex items-center justify-center transition-all shrink-0" title="Close Player">
+                    <span class="material-symbols-rounded text-lg">close</span>
+                </button>
+            </div>
+            <div class="p-4 sm:p-5 bg-slate-950/5 dark:bg-slate-950/60 flex items-center justify-center">
+                <video id="media-modal-video" controls preload="metadata" class="hidden w-full max-h-[70vh] rounded-2xl bg-black border border-slate-200/50 dark:border-white/10 shadow-lg"></video>
+                <audio id="media-modal-audio" controls preload="metadata" class="hidden w-full max-w-xl my-4"></audio>
+            </div>
         </div>
     </div>
 
@@ -1359,6 +1435,7 @@
         </div>
     </div>
 
+    <script src="/static/vendor/purify.min.js"></script>
     <script src="/static/script.js"></script>
 </body>
 </html>

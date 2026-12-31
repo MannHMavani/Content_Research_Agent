@@ -6,7 +6,115 @@ let currentConversationId = null;
 let chatSocket = null;
 let activeStreamMessageId = null;
 let activeStreamText = "";
+let activeStreamStepperSteps = [];
 let activeLoadingId = null;
+let activeStreamConversationId = null;
+let isStreamInFlight = false;
+
+// Async race-condition sequence tokens
+let _switchConvSeq = 0;
+let _fetchFilesSeq = 0;
+let _loadConvsSeq = 0;
+
+// ==========================================
+// 0. XSS SANITIZATION HELPERS
+// ==========================================
+const ALLOWED_SANITIZE_URI_REGEXP = /^(?:(?:https?|media):|\/(?![/\\])|#)/i;
+const BLOCKED_DATA_URI_ATTRS = new Set(['src', 'href', 'xlink:href', 'action', 'formaction', 'poster']);
+const _domPurifyHookedInstances = new WeakSet();
+let _imageModalHideTimer = null;
+let _kgModalHideTimer = null;
+
+function escapeHtml(value) {
+    if (value === null || value === undefined) return "";
+    return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+function hasUnsafePathTraversal(rawPath) {
+    let decoded = rawPath;
+    for (let i = 0; i < 2; i++) {
+        try {
+            const next = decodeURIComponent(decoded);
+            if (next === decoded) break;
+            decoded = next;
+        } catch (_) {
+            break;
+        }
+    }
+    if (decoded.includes("\\") || decoded.includes("\x00")) return true;
+    const withoutQuery = decoded.split(/[?#]/, 1)[0];
+    const segments = withoutQuery.split("/");
+    return segments.some(seg => seg === ".." || seg === ".");
+}
+
+function sanitizeUrl(rawUrl) {
+    if (rawUrl === null || rawUrl === undefined) return "";
+    const trimmed = String(rawUrl).trim();
+    if (!trimmed) return "";
+    // Strip control characters and ASCII whitespace before scheme checks (blocks java\tscript:)
+    const stripped = trimmed.replace(/[\u0000-\u0020\u007f]+/g, "");
+    if (!stripped) return "";
+    if (stripped.startsWith("/") && !stripped.startsWith("//") && !stripped.startsWith("/\\")) {
+        // Inline dot-segment traversal check (blocks /storage/../auth/logout) while keeping sanitizeUrl self-contained
+        let decoded = stripped;
+        for (let i = 0; i < 2; i++) {
+            try {
+                const next = decodeURIComponent(decoded);
+                if (next === decoded) break;
+                decoded = next;
+            } catch (_) {
+                break;
+            }
+        }
+        if (decoded.includes("\\") || decoded.includes("\x00")) return "";
+        if (decoded.split(/[?#]/, 1)[0].split("/").some(seg => seg === ".." || seg === ".")) return "";
+        return trimmed;
+    }
+    const schemeMatch = stripped.match(/^([a-z][a-z0-9+.-]*):/i);
+    if (schemeMatch) {
+        const scheme = schemeMatch[1].toLowerCase();
+        if (scheme === "http" || scheme === "https" || scheme === "media") {
+            return trimmed;
+        }
+        return "";
+    }
+    return "";
+}
+
+function ensureDomPurifyHooks(purify) {
+    if (!purify || typeof purify.addHook !== "function" || _domPurifyHookedInstances.has(purify)) {
+        return;
+    }
+    purify.addHook('uponSanitizeAttribute', (node, data) => {
+        const attrName = (data && typeof data.attrName === "string") ? data.attrName.toLowerCase() : "";
+        if (!BLOCKED_DATA_URI_ATTRS.has(attrName)) return;
+        const rawValue = (data && typeof data.attrValue === "string") ? data.attrValue : "";
+        const normalized = rawValue.replace(/[\u0000-\u0020\u007f]+/g, "");
+        if (/^data:/i.test(normalized)) {
+            data.keepAttr = false;
+        }
+    });
+    _domPurifyHookedInstances.add(purify);
+}
+
+function sanitizeHtml(html) {
+    if (html === null || html === undefined) return "";
+    const raw = String(html);
+    if (typeof DOMPurify !== "undefined" && typeof DOMPurify.sanitize === "function") {
+        ensureDomPurifyHooks(DOMPurify);
+        return DOMPurify.sanitize(raw, {
+            ALLOWED_URI_REGEXP: ALLOWED_SANITIZE_URI_REGEXP,
+            FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form'],
+            FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onanimationstart']
+        });
+    }
+    return escapeHtml(raw);
+}
 
 // Inject cursor typing styles dynamically
 (function injectCursorStyles() {
@@ -61,6 +169,16 @@ function connectWebSocket() {
 
     chatSocket.onclose = async (event) => {
         console.log("WebSocket connection closed, code =", event.code, "reason =", event.reason);
+        // Never leave send button locked or spinner stuck if the socket drops mid-turn
+        if (activeLoadingId) {
+            removeLoading(activeLoadingId);
+            activeLoadingId = null;
+        }
+        isStreamInFlight = false;
+        activeStreamConversationId = null;
+        activeStreamMessageId = null;
+        activeStreamText = "";
+        activeStreamStepperSteps = [];
 
         // Immediate exit if closed due to explicit policy violation
         if (event.code === 1008 || event.code === 4001) {
@@ -98,48 +216,82 @@ function connectWebSocket() {
         console.error("WebSocket error:", error);
     };
 
-    let activeStreamStepperSteps = [];
-
     chatSocket.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
+            const belongsToActiveConv =
+                activeStreamConversationId === null || activeStreamConversationId === currentConversationId;
+
             if (data.type === "start") {
                 if (activeLoadingId) {
                     removeLoading(activeLoadingId);
                     activeLoadingId = null;
                 }
-                activeStreamMessageId = "stream-" + Date.now();
                 activeStreamText = "";
                 activeStreamStepperSteps = [];
-                appendBotStreamMessage(activeStreamMessageId);
+                if (belongsToActiveConv) {
+                    activeStreamMessageId = "stream-" + Date.now();
+                    appendBotStreamMessage(activeStreamMessageId);
+                } else {
+                    activeStreamMessageId = null;
+                }
             } else if (data.type === "research_step") {
-                handleResearchStep(data);
+                if (belongsToActiveConv && activeStreamMessageId) {
+                    handleResearchStep(data);
+                }
             } else if (data.type === "title_updated") {
                 if (data.conversation_id && data.title) {
                     updateConversationTitleInUI(data.conversation_id, data.title);
                 }
             } else if (data.type === "chunk") {
-                activeStreamText += data.text;
-                updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
-            } else if (data.type === "end") {
-                finalizeResearchStepper(activeStreamMessageId);
-                updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
-                activeStreamMessageId = null;
-                activeStreamText = "";
-                activeStreamStepperSteps = [];
-            } else if (data.type === "error") {
-                if (activeLoadingId) {
-                    removeLoading(activeLoadingId);
-                    activeLoadingId = null;
+                activeStreamText += data.text || "";
+                if (belongsToActiveConv && activeStreamMessageId) {
+                    updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
                 }
-                if (activeStreamMessageId) {
-                    updateBotStreamMessage(activeStreamMessageId, "**Error:** " + data.message, true);
-                    activeStreamMessageId = null;
-                    activeStreamStepperSteps = [];
+            } else if (data.type === "replace") {
+                if (activeStreamMessageId && belongsToActiveConv) {
+                    activeStreamText = data.text || "";
+                    updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
                 } else {
-                    appendMessage("bot", "**Error:** " + data.message);
+                    activeStreamText = data.text || "";
                 }
-                showToast(data.message || "Execution error", "error");
+            } else if (data.type === "end") {
+                try {
+                    if (belongsToActiveConv && activeStreamMessageId) {
+                        if (!document.getElementById(activeStreamMessageId)) {
+                            appendBotStreamMessage(activeStreamMessageId);
+                        }
+                        finalizeResearchStepper(activeStreamMessageId);
+                        updateBotStreamMessage(activeStreamMessageId, data.text || activeStreamText, true);
+                    }
+                } finally {
+                    activeStreamMessageId = null;
+                    activeStreamText = "";
+                    activeStreamStepperSteps = [];
+                    activeStreamConversationId = null;
+                    isStreamInFlight = false;
+                }
+            } else if (data.type === "error") {
+                try {
+                    if (activeLoadingId) {
+                        removeLoading(activeLoadingId);
+                        activeLoadingId = null;
+                    }
+                    if (belongsToActiveConv) {
+                        if (activeStreamMessageId && document.getElementById(activeStreamMessageId)) {
+                            updateBotStreamMessage(activeStreamMessageId, "**Error:** " + data.message, true);
+                        } else {
+                            appendMessage("bot", "**Error:** " + data.message);
+                        }
+                        showToast(data.message || "Execution error", "error");
+                    }
+                } finally {
+                    activeStreamMessageId = null;
+                    activeStreamText = "";
+                    activeStreamStepperSteps = [];
+                    activeStreamConversationId = null;
+                    isStreamInFlight = false;
+                }
             }
         } catch (e) {
             console.error("Error processing websocket message:", e);
@@ -152,10 +304,6 @@ function connectWebSocket() {
 // ==========================================
 window.addEventListener('DOMContentLoaded', async () => {
     console.log("Page loaded, fetching session data...");
-
-    if (window.Notification && Notification.permission === "default") {
-        Notification.requestPermission();
-    }
 
     try {
         // Check authentication status first
@@ -188,9 +336,11 @@ window.addEventListener('DOMContentLoaded', async () => {
 // 1.5 CONVERSATION MANAGEMENT
 // ==========================================
 async function loadConversations() {
+    const reqSeq = ++_loadConvsSeq;
     try {
         const response = await fetch(`${API_URL}/tools/conversations`);
         const data = await response.json();
+        if (reqSeq !== _loadConvsSeq) return;
         const list = document.getElementById("conversation-list");
         if (!list) return;
         list.innerHTML = "";
@@ -273,15 +423,21 @@ async function renameConversation(id, currentTitle) {
 
     if (newTitle && newTitle.trim() !== currentTitle) {
         try {
-            await fetch(`${API_URL}/tools/conversations/${id}`, {
+            const response = await fetch(`${API_URL}/tools/conversations/${id}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ title: newTitle.trim() })
             });
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                showToast(errData.message || "Failed to rename chat", "error");
+                return;
+            }
             showToast("Chat renamed", "success");
             await loadConversationsWithoutSwitching();
         } catch (e) {
             console.error(e);
+            showToast("Failed to rename chat", "error");
         }
     }
 }
@@ -307,7 +463,12 @@ async function deleteConversation(id) {
 
     if (result.isConfirmed) {
         try {
-            await fetch(`${API_URL}/tools/conversations/${id}`, { method: "DELETE" });
+            const response = await fetch(`${API_URL}/tools/conversations/${id}`, { method: "DELETE" });
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                showToast(errData.message || "Failed to delete chat", "error");
+                return;
+            }
             showToast("Chat deleted", "info");
 
             if (currentConversationId === id) {
@@ -318,6 +479,7 @@ async function deleteConversation(id) {
             }
         } catch (e) {
             console.error(e);
+            showToast("Failed to delete chat", "error");
         }
     }
 }
@@ -354,10 +516,13 @@ async function createNewConversation() {
             body: JSON.stringify({ title: title.trim() })
         });
         const data = await response.json();
-        if (data.status === 200) {
-            await loadConversations();
-            switchConversation(data.data.id);
+        if (response.ok && data.status === 200) {
+            currentConversationId = data.data.id;
+            await loadConversationsWithoutSwitching();
+            await switchConversation(data.data.id);
             showToast(`Created session: "${title.trim()}"`, "success");
+        } else {
+            showToast(data.message || "Failed to create conversation", "error");
         }
     } catch (e) {
         console.error(e);
@@ -366,10 +531,16 @@ async function createNewConversation() {
 }
 
 async function switchConversation(id) {
+    const reqSeq = ++_switchConvSeq;
     currentConversationId = id;
     const history = document.getElementById("chat-history");
     history.innerHTML = "";
 
+    // Immediately clear stale sidebar files so users can never delete Conv A's file under Conv B's ID
+    const fileListEl = document.getElementById("file-list");
+    const fileTitleEl = document.getElementById("file-list-title");
+    if (fileListEl) fileListEl.innerHTML = "";
+    if (fileTitleEl) fileTitleEl.classList.add("hidden");
 
     // Enable inputs since a chat is active
     updateInputsState(true);
@@ -378,10 +549,12 @@ async function switchConversation(id) {
     if (panel) panel.classList.remove("hidden");
 
     await loadConversationsWithoutSwitching();
+    if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
 
     try {
         const response = await fetch(`${API_URL}/tools/conversations/${id}`);
         const data = await response.json();
+        if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
         if (data.status === 200 && data.data) {
             data.data.forEach(msg => {
                 appendMessage(msg.role, msg.content, false);
@@ -391,8 +564,21 @@ async function switchConversation(id) {
         console.error(e);
     }
 
+    if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
+    // Restore active streaming bubble when user switches away and back mid-stream
+    if (isStreamInFlight && activeStreamConversationId === id) {
+        if (!activeStreamMessageId) {
+            activeStreamMessageId = "stream-" + Date.now();
+        }
+        if (!document.getElementById(activeStreamMessageId)) {
+            appendBotStreamMessage(activeStreamMessageId);
+        }
+        updateBotStreamMessage(activeStreamMessageId, activeStreamText, false);
+    }
+
     // Fetch and populate active files for this conversation
     await fetchActiveFiles(id);
+    if (reqSeq !== _switchConvSeq || currentConversationId !== id) return;
     if (typeof updateKnowledgeGraphBadge === 'function') {
         updateKnowledgeGraphBadge(id);
     }
@@ -400,6 +586,7 @@ async function switchConversation(id) {
 
 async function fetchActiveFiles(conversationId) {
     if (!conversationId) return;
+    const reqSeq = ++_fetchFilesSeq;
 
     const list = document.getElementById("file-list");
     const title = document.getElementById("file-list-title");
@@ -411,6 +598,7 @@ async function fetchActiveFiles(conversationId) {
     try {
         const response = await fetch(`${API_URL}/ingestion/files/${conversationId}`);
         const data = await response.json();
+        if (reqSeq !== _fetchFilesSeq || currentConversationId !== conversationId) return;
         if (data.status === 200 && data.data && data.data.files.length > 0) {
             title.classList.remove("hidden");
             data.data.files.forEach(filename => {
@@ -504,9 +692,11 @@ function updateInputsState(hasChat) {
 }
 
 async function loadConversationsWithoutSwitching() {
+    const reqSeq = ++_loadConvsSeq;
     try {
         const response = await fetch(`${API_URL}/tools/conversations`);
         const data = await response.json();
+        if (reqSeq !== _loadConvsSeq) return;
         const list = document.getElementById("conversation-list");
         if (!list) return;
         list.innerHTML = "";
@@ -562,11 +752,19 @@ function showToast(message, type = "info") {
     };
     const icon = { success: "check_circle", error: "error", info: "info" };
 
-    toast.className = `flex items-center gap-3 px-4 py-3 rounded-xl border ${colors[type]} shadow-lg min-w-[300px] transform transition-all duration-300 translate-x-full opacity-0`;
-    toast.innerHTML = `
-        <span class="material-symbols-rounded text-lg">${icon[type]}</span>
-        <p class="text-xs font-semibold">${message}</p>
-    `;
+    const safeType = Object.prototype.hasOwnProperty.call(colors, type) ? type : "info";
+    toast.className = `flex items-center gap-3 px-4 py-3 rounded-xl border ${colors[safeType]} shadow-lg min-w-[300px] transform transition-all duration-300 translate-x-full opacity-0`;
+
+    const iconEl = document.createElement("span");
+    iconEl.className = "material-symbols-rounded text-lg";
+    iconEl.textContent = icon[safeType];
+
+    const messageEl = document.createElement("p");
+    messageEl.className = "text-xs font-semibold";
+    messageEl.textContent = message;
+
+    toast.appendChild(iconEl);
+    toast.appendChild(messageEl);
 
     container.appendChild(toast);
 
@@ -616,7 +814,7 @@ function addFileCard(filename) {
         </div>
         <div class="flex-1 min-w-0">
             <div class="flex items-center gap-1.5">
-                <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate pr-6" title="${filename}">${meta.cleanName}</p>
+                <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate pr-6" title="${escapeHtml(filename)}">${escapeHtml(meta.cleanName)}</p>
             </div>
             <div class="flex items-center gap-1.5 mt-0.5">
                 <span class="text-[8.5px] font-bold px-1.5 py-0.2 rounded-md ${meta.tagBg} uppercase tracking-wider">${meta.tag}</span>
@@ -625,12 +823,16 @@ function addFileCard(filename) {
                 </span>
             </div>
         </div>
-        <button onclick="deleteFileWorkspace(event, '${filename}', this.closest('.glass-card'))" 
-                class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 opacity-0 group-hover/card:opacity-100 transition-all duration-200" 
+        <button type="button"
+                class="delete-file-btn absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 opacity-0 group-hover/card:opacity-100 transition-all duration-200" 
                 title="Remove File">
             <span class="material-symbols-rounded text-base">delete</span>
         </button>
     `;
+    const deleteBtn = card.querySelector(".delete-file-btn");
+    if (deleteBtn) {
+        deleteBtn.addEventListener("click", (e) => deleteFileWorkspace(e, filename, card));
+    }
     list.appendChild(card);
     card.scrollIntoView({ behavior: 'smooth', block: 'end' });
 }
@@ -677,8 +879,8 @@ async function deleteFileWorkspace(event, filename, cardElement) {
                     <span class="material-symbols-rounded ${iconColor} text-lg">${icon}</span>
                 </div>
                 <div class="min-w-0 flex-1">
-                    <p class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${cleanName}</p>
-                    <p class="text-[10px] text-slate-400 dark:text-slate-500 font-mono truncate mt-0.5">${filename}</p>
+                    <p class="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title="${escapeHtml(filename)}">${escapeHtml(cleanName)}</p>
+                    <p class="text-[10px] text-slate-400 dark:text-slate-500 font-mono truncate mt-0.5">${escapeHtml(filename)}</p>
                 </div>
             </div>
         `,
@@ -738,59 +940,63 @@ async function handleFileUpload(files) {
     if (isUploadingFile) return;
     isUploadingFile = true;
 
-    const file = files[0];
-
-    // If no conversation is selected, auto-create one first
-    if (!currentConversationId) {
-        try {
-            const resp = await fetch(`${API_URL}/tools/conversations`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ title: file.name.replace(/\.[^/.]+$/, "") || "New Chat" })
-            });
-            const convData = await resp.json();
-            if (convData.status === 200 && convData.data) {
-                currentConversationId = convData.data.id;
-                await loadConversationsWithoutSwitching();
-                switchConversation(currentConversationId);
-            }
-        } catch (err) {
-            console.error("Failed to auto-create conversation for upload:", err);
-        }
-    }
-
-    const formData = new FormData();
-    formData.append("file", file);
-    if (currentConversationId) {
-        formData.append("conversation_id", currentConversationId);
-    }
-
-    showToast(`Uploading ${file.name}...`, "info");
+    const fileList = Array.from(files);
 
     try {
-        const response = await fetch(`${API_URL}/ingestion/upload`, { method: "POST", body: formData });
-        const data = await response.json();
-
-        if (response.ok && data.status === 200) {
-            if (data.data && data.data.already_indexed) {
-                showToast(`✨ ${data.data.filename || file.name} already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
-                addFileCard(data.data.filename);
-                if (typeof updateKnowledgeGraphBadge === 'function') {
-                    updateKnowledgeGraphBadge(currentConversationId);
+        for (const file of fileList) {
+            // If no conversation is selected, auto-create one first
+            if (!currentConversationId) {
+                try {
+                    const resp = await fetch(`${API_URL}/tools/conversations`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ title: file.name.replace(/\.[^/.]+$/, "") || "New Chat" })
+                    });
+                    const convData = await resp.json();
+                    if (convData.status === 200 && convData.data) {
+                        currentConversationId = convData.data.id;
+                        await loadConversationsWithoutSwitching();
+                        await switchConversation(currentConversationId);
+                    }
+                } catch (err) {
+                    console.error("Failed to auto-create conversation for upload:", err);
                 }
-                return;
             }
-            showToast("Upload accepted! Processing in background...", "info");
-            if (data.data && data.data.task_id) {
-                trackIngestionProgress(data.data.task_id, data.data.filename);
-            } else {
-                addFileCard(data.data.filename);
+
+            const formData = new FormData();
+            formData.append("file", file);
+            if (currentConversationId) {
+                formData.append("conversation_id", currentConversationId);
             }
-        } else {
-            throw new Error(data.message || "Failed to upload file");
+
+            showToast(`Uploading ${file.name}...`, "info");
+
+            try {
+                const response = await fetch(`${API_URL}/ingestion/upload`, { method: "POST", body: formData });
+                const data = await response.json();
+
+                if (response.ok && data.status === 200) {
+                    if (data.data && data.data.already_indexed) {
+                        showToast(`✨ ${data.data.filename || file.name} already in Knowledge Base — reused embeddings (0 tokens used)`, "success");
+                        addFileCard(data.data.filename);
+                        if (typeof updateKnowledgeGraphBadge === 'function') {
+                            updateKnowledgeGraphBadge(currentConversationId);
+                        }
+                        continue;
+                    }
+                    showToast("Upload accepted! Processing in background...", "info");
+                    if (data.data && data.data.task_id) {
+                        trackIngestionProgress(data.data.task_id, data.data.filename);
+                    } else {
+                        addFileCard(data.data.filename);
+                    }
+                } else {
+                    throw new Error(data.message || "Failed to upload file");
+                }
+            } catch (error) {
+                showToast(error.message, "error");
+            }
         }
-    } catch (error) {
-        showToast(error.message, "error");
     } finally {
         isUploadingFile = false;
         const fileInput = document.getElementById("file-upload");
@@ -955,7 +1161,7 @@ function updateCardPipelineStepper(card, stage, progress) {
     });
 }
 
-function trackIngestionProgress(taskId, filename) {
+function trackIngestionProgress(taskId, filename, originConversationId = currentConversationId) {
     const list = document.getElementById("active-ingestions-list");
     const meta = getIngestChannelMeta(filename);
 
@@ -972,7 +1178,7 @@ function trackIngestionProgress(taskId, filename) {
                     <div class="w-6 h-6 rounded-lg ${meta.tagBg} flex items-center justify-center shrink-0 shadow-2xs">
                         <span class="material-symbols-rounded ${meta.iconColor} text-sm">${meta.icon}</span>
                     </div>
-                    <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title="${filename}">${meta.cleanName}</p>
+                    <p class="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title="${escapeHtml(filename)}">${escapeHtml(meta.cleanName)}</p>
                 </div>
                 <span class="task-pct px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200/60 dark:border-indigo-500/20 text-[10px] font-mono font-bold text-indigo-600 dark:text-indigo-400 shrink-0">5%</span>
             </div>
@@ -1069,7 +1275,8 @@ function trackIngestionProgress(taskId, filename) {
             }
         });
 
-        sseSource.addEventListener("complete", (e) => {
+        const handleSseComplete = (e) => {
+            if (isCompleted) return;
             isCompleted = true;
             clearInterval(timerInterval);
             if (sseSource) sseSource.close();
@@ -1108,9 +1315,11 @@ function trackIngestionProgress(taskId, filename) {
                 updateCardPipelineStepper(currentCard, "COMPLETED", 100);
 
                 showToast(`Indexed ${meta.cleanName} (${data.chunks_processed || 0} chunks in ${totalSecs}s)`, "success");
-                addFileCard(filename);
-                if (typeof updateKnowledgeGraphBadge === 'function') {
-                    updateKnowledgeGraphBadge(currentConversationId);
+                if (currentConversationId === originConversationId) {
+                    addFileCard(filename);
+                    if (typeof updateKnowledgeGraphBadge === 'function') {
+                        updateKnowledgeGraphBadge(originConversationId);
+                    }
                 }
 
                 setTimeout(() => {
@@ -1122,32 +1331,72 @@ function trackIngestionProgress(taskId, filename) {
                     }, 400);
                 }, 1200);
             }
-        });
+        };
+        sseSource.addEventListener("complete", handleSseComplete);
+        sseSource.addEventListener("completed", handleSseComplete);
 
-        sseSource.addEventListener("error", (e) => {
+        const handleSseError = (e) => {
             if (isCompleted) return;
-            console.warn("SSE connection error for task", taskId, e);
+            isCompleted = true;
             clearInterval(timerInterval);
             if (sseSource) sseSource.close();
 
-            // Seamless fallback to polling
-            pollTaskStatus(taskId, filename, startTime);
-        });
+            // Check if server emitted an explicit terminal FAILED JSON event
+            if (e && typeof e.data === "string" && e.data.trim()) {
+                try {
+                    const errPayload = JSON.parse(e.data);
+                    if (errPayload && errPayload.status === "FAILED") {
+                        const msg = errPayload.error_message || errPayload.message || "Ingestion failed";
+                        showToast(`Failed to process ${filename}: ${msg}`, "error");
+                        const currentCard = document.getElementById(cardId);
+                        if (currentCard) {
+                            currentCard.className = "apple-card-spring p-3 rounded-2xl bg-rose-50/60 dark:bg-rose-950/30 border border-rose-300/80 dark:border-rose-500/30 shadow-sm backdrop-blur-xl mb-2.5 relative overflow-hidden group";
+                            const msgEl = currentCard.querySelector(".task-msg");
+                            if (msgEl) msgEl.textContent = msg;
+                            const iconEl = currentCard.querySelector(".task-icon");
+                            if (iconEl) {
+                                iconEl.textContent = "error";
+                                iconEl.className = "task-icon material-symbols-rounded text-xs text-rose-500 shrink-0";
+                            }
+                            const pctEl = currentCard.querySelector(".task-pct");
+                            if (pctEl) {
+                                pctEl.textContent = "Failed";
+                                pctEl.className = "task-pct px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-[10px] font-bold";
+                            }
+                            setTimeout(() => {
+                                currentCard.remove();
+                                updateActiveIngestionTrayCount();
+                            }, 5000);
+                        }
+                        return;
+                    }
+                } catch (_) {}
+            }
+
+            console.warn("SSE connection error for task", taskId, e);
+            // Seamless fallback to polling (preserving origin conversation and current progress)
+            pollTaskStatus(taskId, filename, startTime, originConversationId);
+        };
+        sseSource.addEventListener("error", handleSseError);
+        sseSource.addEventListener("failed", handleSseError);
 
     } catch (err) {
         console.warn("Could not initiate EventSource, falling back to polling:", err);
         clearInterval(timerInterval);
-        pollTaskStatus(taskId, filename, startTime);
+        pollTaskStatus(taskId, filename, startTime, originConversationId);
     }
 }
 
-async function pollTaskStatus(taskId, filename, existingStartTime) {
+async function pollTaskStatus(taskId, filename, existingStartTime, originConversationId = currentConversationId) {
     const pollInterval = 2000;
     const maxRetries = 150; // up to 5 minutes
     let retries = 0;
     const cardId = `ingestion-task-${taskId}`;
     const startTime = existingStartTime || performance.now();
     const meta = getIngestChannelMeta(filename);
+    const existingCard = document.getElementById(cardId);
+    const existingBar = existingCard ? existingCard.querySelector(".task-bar") : null;
+    let maxPctSeen = existingBar ? (parseInt(existingBar.style.width, 10) || 20) : 20;
 
     const poll = async () => {
         try {
@@ -1196,9 +1445,11 @@ async function pollTaskStatus(taskId, filename, existingStartTime) {
                         updateCardPipelineStepper(currentCard, "COMPLETED", 100);
 
                         showToast(`Indexed ${meta.cleanName} (${task.chunks_processed || 0} chunks in ${totalSecs}s)`, "success");
-                        addFileCard(filename);
-                        if (typeof updateKnowledgeGraphBadge === 'function') {
-                            updateKnowledgeGraphBadge(currentConversationId);
+                        if (currentConversationId === originConversationId) {
+                            addFileCard(filename);
+                            if (typeof updateKnowledgeGraphBadge === 'function') {
+                                updateKnowledgeGraphBadge(originConversationId);
+                            }
                         }
 
                         setTimeout(() => {
@@ -1211,9 +1462,11 @@ async function pollTaskStatus(taskId, filename, existingStartTime) {
                         }, 1200);
                     } else {
                         showToast(`Successfully indexed ${filename} (${task.chunks_processed || 0} chunks)`, "success");
-                        addFileCard(filename);
-                        if (typeof updateKnowledgeGraphBadge === 'function') {
-                            updateKnowledgeGraphBadge(currentConversationId);
+                        if (currentConversationId === originConversationId) {
+                            addFileCard(filename);
+                            if (typeof updateKnowledgeGraphBadge === 'function') {
+                                updateKnowledgeGraphBadge(originConversationId);
+                            }
                         }
                     }
                     return;
@@ -1240,14 +1493,14 @@ async function pollTaskStatus(taskId, filename, existingStartTime) {
                     }
                     return;
                 } else {
-                    // Task still processing
+                    // Task still processing (never regress progress bar backwards)
                     if (currentCard) {
-                        const pct = Math.min(85, 20 + retries * 5);
+                        maxPctSeen = Math.max(maxPctSeen, Math.min(85, 20 + retries * 5));
                         const pctEl = currentCard.querySelector(".task-pct");
                         const barEl = currentCard.querySelector(".task-bar");
-                        if (pctEl) pctEl.textContent = `${pct}%`;
-                        if (barEl) barEl.style.width = `${pct}%`;
-                        updateCardPipelineStepper(currentCard, "PROCESSING", pct);
+                        if (pctEl) pctEl.textContent = `${maxPctSeen}%`;
+                        if (barEl) barEl.style.width = `${maxPctSeen}%`;
+                        updateCardPipelineStepper(currentCard, "PROCESSING", maxPctSeen);
                     }
                 }
             }
@@ -1287,7 +1540,7 @@ async function handlePaste() {
             if (convData.status === 200 && convData.data) {
                 currentConversationId = convData.data.id;
                 await loadConversationsWithoutSwitching();
-                switchConversation(currentConversationId);
+                await switchConversation(currentConversationId);
             }
         } catch (err) {
             console.error("Failed to auto-create conversation for paste:", err);
@@ -1345,7 +1598,7 @@ async function ensureConversationForIngest(defaultTitle = "New Research Chat") {
             if (convData.status === 200 && convData.data) {
                 currentConversationId = convData.data.id;
                 await loadConversationsWithoutSwitching();
-                switchConversation(currentConversationId);
+                await switchConversation(currentConversationId);
             }
         } catch (err) {
             console.error("Failed to auto-create conversation for ingest:", err);
@@ -1615,20 +1868,30 @@ async function resetSession() {
             const data = await response.json();
             if (!response.ok || data.status !== 200) throw new Error(data.message || "Could not reset session.");
 
-            // UI Cleanup
+            // UI Cleanup + reset any in-flight stream state so sends are never left stuck
+            if (activeLoadingId) {
+                removeLoading(activeLoadingId);
+                activeLoadingId = null;
+            }
+            isStreamInFlight = false;
+            activeStreamConversationId = null;
+            activeStreamMessageId = null;
+            activeStreamText = "";
+            activeStreamStepperSteps = [];
+
             document.getElementById("chat-history").innerHTML = "";
             document.getElementById("file-list").innerHTML = "";
             document.getElementById("file-list-title").classList.add("hidden");
 
-            // Re-add welcome screen
+            // Re-add welcome screen (dark/light aware)
             const history = document.getElementById("chat-history");
             history.innerHTML = `
-                <div class="flex flex-col items-center justify-center h-full text-center space-y-4 opacity-60 animate-pulse" id="welcome-screen">
-                    <div class="w-16 h-16 bg-gray-100 rounded-2xl flex items-center justify-center mb-2">
-                        <span class="material-symbols-rounded text-gray-400 text-4xl">smart_toy</span>
+                <div class="flex flex-col items-center justify-center h-full text-center space-y-4 opacity-80" id="welcome-screen">
+                    <div class="w-16 h-16 bg-brand-500/10 border border-brand-500/20 rounded-2xl flex items-center justify-center mb-2">
+                        <span class="material-symbols-rounded text-brand-600 dark:text-brand-400 text-4xl">smart_toy</span>
                     </div>
-                    <h2 class="text-xl font-semibold text-gray-700">What shall we analyze today?</h2>
-                    <p class="text-sm text-gray-500 max-w-md">Upload a document to unlock specialized tools like Summarization, Comparison, and Data Extraction.</p>
+                    <h2 class="text-xl font-semibold text-slate-800 dark:text-white">What shall we analyze today?</h2>
+                    <p class="text-sm text-slate-500 dark:text-slate-400 max-w-md">Upload a document to unlock specialized tools like Summarization, Comparison, and Data Extraction.</p>
                 </div>
             `;
 
@@ -1698,6 +1961,11 @@ async function sendMessage() {
     const message = inputField.value.trim();
     if (!message) return;
 
+    if (isStreamInFlight) {
+        showToast("Please wait for the current response to finish.", "info");
+        return;
+    }
+
     if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN) {
         showToast("Connecting to server... Please wait a moment and try again.", "warning");
         connectWebSocket();
@@ -1709,6 +1977,8 @@ async function sendMessage() {
 
     appendMessage("user", message);
     inputField.value = "";
+    activeStreamConversationId = currentConversationId;
+    isStreamInFlight = true;
     activeLoadingId = appendLoading();
 
     try {
@@ -1723,6 +1993,8 @@ async function sendMessage() {
             removeLoading(activeLoadingId);
             activeLoadingId = null;
         }
+        activeStreamConversationId = null;
+        isStreamInFlight = false;
         appendMessage("bot", "**Error:** Could not connect to the agent.");
         showToast("Failed to send message", "error");
     }
@@ -1743,7 +2015,12 @@ function appendBotStreamMessage(id) {
             <div class="message-content glass-card border border-slate-200/80 dark:border-white/5 text-slate-800 dark:text-slate-200 w-full overflow-hidden px-6 py-5 rounded-2xl rounded-tl-none text-[13.5px] leading-relaxed prose prose-p:my-1.5 prose-ul:my-1 break-words">
                 <p></p>
             </div>
-            <div class="action-panel flex justify-end mt-2 hidden">
+            <div class="action-panel flex justify-end gap-2 mt-2 hidden">
+                <button class="copy-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
+                        title="Copy Markdown">
+                    <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">content_copy</span>
+                    Copy
+                </button>
                 <button class="download-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
                         title="Download as Markdown">
                     <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">download</span>
@@ -1824,8 +2101,8 @@ function renderLiveStepper(container, steps) {
             <div class="flex items-start gap-2.5 transition-all duration-300">
                 ${iconHtml}
                 <div class="min-w-0 flex-1">
-                    <p class="text-xs ${titleClass} leading-tight">${step.title}</p>
-                    ${step.detail ? `<p class="text-[11px] ${detailClass} mt-0.5 leading-snug break-words whitespace-pre-line">${step.detail}</p>` : ''}
+                    <p class="text-xs ${titleClass} leading-tight">${escapeHtml(step.title)}</p>
+                    ${step.detail ? `<p class="text-[11px] ${detailClass} mt-0.5 leading-snug break-words whitespace-pre-line">${escapeHtml(step.detail)}</p>` : ''}
                 </div>
             </div>
         `;
@@ -1869,8 +2146,8 @@ function finalizeResearchStepper(msgId) {
         <div class="flex items-start gap-2.5 py-1.5 border-b border-slate-100 dark:border-white/5 last:border-0">
             <span class="material-symbols-rounded text-emerald-500 text-sm shrink-0 mt-0.5">check_circle</span>
             <div class="min-w-0 flex-1">
-                <p class="text-xs font-semibold text-slate-700 dark:text-slate-200">${step.title}</p>
-                ${step.detail ? `<p class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 whitespace-pre-line">${step.detail}</p>` : ''}
+                <p class="text-xs font-semibold text-slate-700 dark:text-slate-200">${escapeHtml(step.title)}</p>
+                ${step.detail ? `<p class="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 whitespace-pre-line">${escapeHtml(step.detail)}</p>` : ''}
             </div>
         </div>
     `).join("");
@@ -2010,7 +2287,7 @@ function renderMarkdownWithTables(text) {
             return `<div class="table-responsive-wrapper">${match}</div>`;
         });
     }
-    return html;
+    return sanitizeHtml(html);
 }
 
 function renderStreamContent(div, text, isDone) {
@@ -2047,6 +2324,10 @@ function renderStreamContent(div, text, isDone) {
             if (window.Motion && typeof window.Motion.animate === "function") {
                 window.Motion.animate(actionPanel, { opacity: [0, 1], y: [4, 0] }, { duration: 0.25, easing: "ease-out" });
             }
+            const copyBtnEl = actionPanel.querySelector('.copy-report-btn');
+            if (copyBtnEl) {
+                copyBtnEl.onclick = () => copyMessageText(text);
+            }
             const downloadBtnEl = actionPanel.querySelector('.download-report-btn');
             if (downloadBtnEl) {
                 downloadBtnEl.onclick = () => downloadReportDirect(text);
@@ -2055,11 +2336,11 @@ function renderStreamContent(div, text, isDone) {
     } else {
         if (processedText) {
             let parsedHtml = renderMarkdownWithTables(processedText);
-            // Append inline cursor safely before closing tag
-            if (parsedHtml.includes("</p>")) {
-                parsedHtml = parsedHtml.replace(/<\/p>$/, '<span class="stream-cursor"></span></p>');
-            } else if (parsedHtml.includes("</li>")) {
-                parsedHtml = parsedHtml.replace(/<\/li>$/, '<span class="stream-cursor"></span></li>');
+            // Append inline cursor safely before closing tag (handle trailing whitespace/newlines from DOMPurify)
+            if (/<\/p>\s*$/.test(parsedHtml)) {
+                parsedHtml = parsedHtml.replace(/<\/p>\s*$/, '<span class="stream-cursor"></span></p>');
+            } else if (/<\/li>\s*$/.test(parsedHtml)) {
+                parsedHtml = parsedHtml.replace(/<\/li>\s*$/, '<span class="stream-cursor"></span></li>');
             } else {
                 parsedHtml += '<span class="stream-cursor"></span>';
             }
@@ -2087,43 +2368,108 @@ function prepareMarkdownText(text) {
         .replace(/\u2013/g, "-")           // En-dash -> standard hyphen
         .replace(/\u200b/g, "");           // Zero-width space -> remove
 
-    // 2. Check if there is text outside <think>...</think>
-    const withoutThink = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/<think>[\s\S]*$/gi, "").trim();
-    
-    if (withoutThink.length > 0) {
-        cleaned = withoutThink;
+    // 2. Strip <think>...</think> blocks cleanly (never leak unclosed reasoning mid-stream)
+    const hasUnclosedThink = /<think>/i.test(cleaned) && !/<\/think>/i.test(cleaned);
+    if (hasUnclosedThink) {
+        const beforeThink = cleaned.replace(/<think>[\s\S]*$/i, "").trim();
+        if (!beforeThink) return "";
+        cleaned = beforeThink;
     } else {
-        // Fallback: If content was inside think tags, strip only the tags so text is still visible
-        cleaned = cleaned.replace(/<\/?think>/gi, "").trim();
+        const withoutThink = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+        cleaned = withoutThink.length > 0 ? withoutThink : cleaned.replace(/<\/?think>/gi, "").trim();
     }
-    
-    // Strip redundant outer ```markdown ... ``` or ```md ... ``` wrappers if the LLM wrapped the entire answer in a code block
-    const outerCodeBlockRegex = /^```(?:markdown|md)?\s*([\s\S]*?)\s*```$/i;
+
+    // Strip redundant outer ```markdown ... ``` or ```md ... ``` wrapper ONLY (preserve plain code blocks)
+    const outerCodeBlockRegex = /^```(?:markdown|md)\s*\n([\s\S]*?)\n```$/i;
     const match = cleaned.match(outerCodeBlockRegex);
-    if (match) {
+    if (match && !match[1].includes("```")) {
         cleaned = match[1].trim();
     }
-    
-    // Pre-process markdown images: replace unencoded spaces and fix relative storage paths
-    return cleaned.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (match, alt, url) => {
-        let cleanUrl = url.trim().replace(/ /g, '%20');
-        if (!cleanUrl.startsWith('http') && !cleanUrl.startsWith('/storage/') && !cleanUrl.startsWith('/static/')) {
-            if (cleanUrl.startsWith('/')) {
-                cleanUrl = cleanUrl.substring(1);
+
+    // Pre-process markdown images while skipping fenced code blocks and inline code spans
+    let result = "";
+    let idx = 0;
+    while (idx < cleaned.length) {
+        // Skip fenced code blocks ```...```
+        if (cleaned.startsWith("```", idx)) {
+            const closeFence = cleaned.indexOf("```", idx + 3);
+            if (closeFence === -1) {
+                result += cleaned.slice(idx);
+                break;
             }
-            cleanUrl = '/storage/' + cleanUrl;
+            result += cleaned.slice(idx, closeFence + 3);
+            idx = closeFence + 3;
+            continue;
         }
-        return `![${alt}](${cleanUrl})`;
-    });
+        // Skip inline code spans `...`
+        if (cleaned[idx] === "`") {
+            const closeTick = cleaned.indexOf("`", idx + 1);
+            if (closeTick !== -1) {
+                result += cleaned.slice(idx, closeTick + 1);
+                idx = closeTick + 1;
+                continue;
+            }
+        }
+        if (cleaned.startsWith("![", idx)) {
+            const altEnd = cleaned.indexOf("](", idx + 2);
+            if (altEnd !== -1) {
+                const alt = cleaned.slice(idx + 2, altEnd);
+                if (!alt.includes("]") && !alt.includes("\n")) {
+                    let p = altEnd + 2;
+                    let depth = 1;
+                    while (p < cleaned.length && depth > 0) {
+                        if (cleaned[p] === "\\") {
+                            p += 2;
+                            continue;
+                        }
+                        if (cleaned[p] === "(") depth++;
+                        else if (cleaned[p] === ")") depth--;
+                        p++;
+                    }
+                    if (depth === 0) {
+                        const rawUrl = cleaned.slice(altEnd + 2, p - 1);
+                        let cleanUrl = rawUrl.trim().replace(/ /g, '%20');
+                        const schemeMatch = cleanUrl.replace(/[\u0000-\u0020\u007f]+/g, '').match(/^([a-z][a-z0-9+.-]*):/i);
+                        if (schemeMatch) {
+                            cleanUrl = sanitizeUrl(cleanUrl);
+                        } else if (cleanUrl.startsWith('//') || cleanUrl.startsWith('/\\')) {
+                            cleanUrl = '';
+                        } else if (!cleanUrl.startsWith('/storage/') && !cleanUrl.startsWith('/static/')) {
+                            if (cleanUrl.startsWith('/')) {
+                                cleanUrl = cleanUrl.substring(1);
+                            }
+                            cleanUrl = sanitizeUrl('/storage/' + cleanUrl);
+                        } else {
+                            cleanUrl = sanitizeUrl(cleanUrl);
+                        }
+                        if (cleanUrl) {
+                            result += `![${alt}](${cleanUrl})`;
+                        }
+                        idx = p;
+                        continue;
+                    }
+                }
+            }
+        }
+        result += cleaned[idx];
+        idx++;
+    }
+    return result;
 }
 
 function openImageModal(src, alt) {
+    const safeSrc = sanitizeUrl(src);
+    if (!safeSrc) return;
     const modal = document.getElementById("image-modal");
     const img = document.getElementById("image-modal-img");
     const caption = document.getElementById("image-modal-caption");
     if (!modal || !img) return;
 
-    img.src = src;
+    if (_imageModalHideTimer) {
+        clearTimeout(_imageModalHideTimer);
+        _imageModalHideTimer = null;
+    }
+    img.src = safeSrc;
     caption.textContent = alt || "Keyframe Image";
     modal.classList.remove("hidden");
     setTimeout(() => {
@@ -2134,9 +2480,201 @@ function openImageModal(src, alt) {
 function closeImageModal() {
     const modal = document.getElementById("image-modal");
     if (!modal) return;
+    if (_imageModalHideTimer) clearTimeout(_imageModalHideTimer);
     modal.classList.add("opacity-0");
-    setTimeout(() => {
+    _imageModalHideTimer = setTimeout(() => {
         modal.classList.add("hidden");
+        _imageModalHideTimer = null;
+    }, 300);
+}
+
+const VIDEO_MEDIA_EXTENSIONS = new Set([".mp4", ".mov", ".mkv", ".webm"]);
+let _mediaModalHideTimer = null;
+let _pendingMediaSeek = null;
+
+function clearPendingMediaSeek() {
+    if (_pendingMediaSeek) {
+        _pendingMediaSeek.el.removeEventListener("loadedmetadata", _pendingMediaSeek.handler);
+        _pendingMediaSeek = null;
+    }
+}
+
+function formatMediaTimestamp(seconds) {
+    const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
+}
+
+function parseMediaHref(mediaHref) {
+    if (typeof mediaHref !== "string") return null;
+    const trimmed = mediaHref.trim();
+    if (!trimmed || !/^media:\/\//i.test(trimmed)) return null;
+
+    const withoutScheme = trimmed.slice("media://".length);
+    const hashIndex = withoutScheme.indexOf("#");
+    const rawPath = hashIndex === -1 ? withoutScheme : withoutScheme.slice(0, hashIndex);
+    const fragment = hashIndex === -1 ? "" : withoutScheme.slice(hashIndex + 1);
+
+    if (!rawPath) return null;
+
+    let decodedPath;
+    try {
+        decodedPath = decodeURIComponent(rawPath);
+    } catch (e) {
+        return null;
+    }
+
+    if (/[\u0000-\u001f\u007f\\]/.test(rawPath) || /[\u0000-\u001f\u007f\\]/.test(decodedPath)) {
+        return null;
+    }
+    if (rawPath.startsWith("//") || decodedPath.startsWith("//") || rawPath.includes("//") || decodedPath.includes("//")) {
+        return null;
+    }
+
+    const rawSegments = rawPath.split("/");
+    const decodedSegments = decodedPath.split("/");
+    if (rawSegments.includes("..") || decodedSegments.includes("..") || rawSegments.includes(".") || decodedSegments.includes(".")) {
+        return null;
+    }
+
+    let cleanPath = rawPath.startsWith("/") ? rawPath.slice(1) : rawPath;
+    while (cleanPath.startsWith("storage/")) {
+        cleanPath = cleanPath.slice("storage/".length);
+    }
+    if (!cleanPath || cleanPath.endsWith("/")) return null;
+
+    const compactPath = cleanPath.replace(/[\u0000-\u0020\u007f]+/g, "");
+    if (/^[a-z][a-z0-9+.-]*:/i.test(compactPath)) {
+        return null;
+    }
+
+    let decodedClean = decodedPath.startsWith("/") ? decodedPath.slice(1) : decodedPath;
+    while (decodedClean.startsWith("storage/")) {
+        decodedClean = decodedClean.slice("storage/".length);
+    }
+    if (!decodedClean || decodedClean.endsWith("/")) return null;
+    const compactDecoded = decodedClean.replace(/[\u0000-\u0020\u007f]+/g, "");
+    if (/^[a-z][a-z0-9+.-]*:/i.test(compactDecoded)) {
+        return null;
+    }
+
+    const resolvedUrl = sanitizeUrl("/storage/" + cleanPath);
+    if (!resolvedUrl || !resolvedUrl.startsWith("/storage/")) return null;
+
+    let startSeconds = 0;
+    if (fragment) {
+        const tMatch = fragment.match(/(?:^|[&,])t=([^&,]+)/i);
+        if (tMatch) {
+            const rawTime = tMatch[1].trim();
+            if (/^\d+:\d{1,2}(?::\d{1,2})?$/.test(rawTime)) {
+                const parts = rawTime.split(":").map(Number);
+                if (parts.length === 2) {
+                    startSeconds = parts[0] * 60 + parts[1];
+                } else if (parts.length === 3) {
+                    startSeconds = parts[0] * 3600 + parts[1] * 60 + parts[2];
+                }
+            } else {
+                const cleanedTime = rawTime.replace(/s$/i, "");
+                const parsedTime = Number(cleanedTime);
+                if (Number.isFinite(parsedTime) && parsedTime >= 0) {
+                    startSeconds = parsedTime;
+                }
+            }
+        }
+    }
+
+    const filename = decodedClean.split("/").pop() || cleanPath.split("/").pop() || "";
+    if (!filename) return null;
+    const dotIndex = filename.lastIndexOf(".");
+    const ext = dotIndex !== -1 ? filename.slice(dotIndex).toLowerCase() : "";
+
+    return {
+        src: resolvedUrl,
+        filename: filename,
+        startSeconds: startSeconds,
+        isVideo: VIDEO_MEDIA_EXTENSIONS.has(ext)
+    };
+}
+
+function openMediaModal(mediaHref, label) {
+    const parsed = parseMediaHref(mediaHref);
+    if (!parsed) {
+        showToast("Invalid or unsafe media link.", "error");
+        return;
+    }
+
+    const modal = document.getElementById("media-modal");
+    const titleEl = document.getElementById("media-modal-title");
+    const timestampEl = document.getElementById("media-modal-timestamp");
+    const videoEl = document.getElementById("media-modal-video");
+    const audioEl = document.getElementById("media-modal-audio");
+    if (!modal || !videoEl || !audioEl) return;
+
+    if (_mediaModalHideTimer) {
+        clearTimeout(_mediaModalHideTimer);
+        _mediaModalHideTimer = null;
+    }
+    clearPendingMediaSeek();
+
+    if (titleEl) {
+        titleEl.textContent = parsed.filename || (label ? String(label).trim() : "") || "Media Clip";
+    }
+    if (timestampEl) {
+        timestampEl.textContent = formatMediaTimestamp(parsed.startSeconds);
+    }
+
+    const activeEl = parsed.isVideo ? videoEl : audioEl;
+    const inactiveEl = parsed.isVideo ? audioEl : videoEl;
+
+    inactiveEl.pause();
+    inactiveEl.removeAttribute("src");
+    inactiveEl.load();
+    inactiveEl.classList.add("hidden");
+
+    activeEl.pause();
+    activeEl.classList.remove("hidden");
+    activeEl.src = parsed.src;
+    if (parsed.startSeconds > 0) {
+        const seekHandler = () => {
+            _pendingMediaSeek = null;
+            try {
+                activeEl.currentTime = parsed.startSeconds;
+            } catch (e) {}
+        };
+        _pendingMediaSeek = { el: activeEl, handler: seekHandler };
+        activeEl.addEventListener("loadedmetadata", seekHandler, { once: true });
+    }
+    activeEl.load();
+    activeEl.play().catch(() => {});
+
+    modal.classList.remove("hidden");
+    setTimeout(() => {
+        modal.classList.remove("opacity-0");
+    }, 10);
+}
+
+function closeMediaModal() {
+    clearPendingMediaSeek();
+    const modal = document.getElementById("media-modal");
+    const videoEl = document.getElementById("media-modal-video");
+    const audioEl = document.getElementById("media-modal-audio");
+    [videoEl, audioEl].forEach((el) => {
+        if (!el) return;
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+    });
+    if (!modal) return;
+    modal.classList.add("opacity-0");
+    if (_mediaModalHideTimer) {
+        clearTimeout(_mediaModalHideTimer);
+    }
+    _mediaModalHideTimer = setTimeout(() => {
+        modal.classList.add("hidden");
+        _mediaModalHideTimer = null;
     }, 300);
 }
 
@@ -2148,7 +2686,7 @@ function appendMessage(role, text) {
     div.className = `msg-animate flex gap-4 max-w-5xl mx-auto ${isBot ? "" : "flex-row-reverse"}`;
     
     const processedText = isBot ? prepareMarkdownText(text) : text;
-    const contentHtml = isBot ? renderMarkdownWithTables(processedText) : text.replace(/\n/g, '<br>');
+    const contentHtml = isBot ? renderMarkdownWithTables(processedText) : escapeHtml(text).replace(/\n/g, '<br>');
 
     div.innerHTML = `
         <div class="w-9 h-9 rounded-xl ${isBot ? "bg-brand-500/10 border border-brand-500/20 text-brand-500 dark:text-brand-400" : "bg-slate-800 border border-white/5 text-slate-300"} flex items-center justify-center flex-shrink-0 shadow-md">
@@ -2159,7 +2697,12 @@ function appendMessage(role, text) {
                 ${contentHtml}
             </div>
             ${isBot ? `
-                <div class="flex justify-end mt-2">
+                <div class="flex justify-end gap-2 mt-2">
+                    <button class="copy-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
+                            title="Copy Markdown">
+                        <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">content_copy</span>
+                        Copy
+                    </button>
                     <button class="download-report-btn flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-200 dark:border-white/5 hover:border-brand-500/20 rounded-lg transition-all group cursor-pointer"
                             title="Download as Markdown">
                         <span class="material-symbols-rounded text-sm text-slate-500 group-hover:text-brand-500 dark:group-hover:text-brand-400 transition">download</span>
@@ -2172,6 +2715,10 @@ function appendMessage(role, text) {
     
     // Bind click event directly to prevent inline onclick string escaping syntax errors
     if (isBot) {
+        const copyBtnEl = div.querySelector('.copy-report-btn');
+        if (copyBtnEl) {
+            copyBtnEl.onclick = () => copyMessageText(text);
+        }
         const downloadBtnEl = div.querySelector('.download-report-btn');
         if (downloadBtnEl) {
             downloadBtnEl.onclick = () => downloadReportDirect(text);
@@ -2219,6 +2766,19 @@ function removeLoading(id) { const el = document.getElementById(id); if (el) el.
 // ==========================================
 // 9. DOWNLOAD HELPER
 // ==========================================
+async function copyMessageText(text) {
+    if (!text) {
+        showToast("No content to copy", "error");
+        return;
+    }
+    try {
+        await navigator.clipboard.writeText(text);
+        showToast("Copied response to clipboard", "success");
+    } catch (e) {
+        showToast("Failed to copy to clipboard", "error");
+    }
+}
+
 function downloadReportDirect(text) {
     try {
         if (!text) {
@@ -2319,6 +2879,18 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         });
     }
+
+    const chatHistory = document.getElementById("chat-history");
+    if (chatHistory) {
+        chatHistory.addEventListener("click", (event) => {
+            const link = event.target && typeof event.target.closest === "function"
+                ? event.target.closest('a[href^="media://"]')
+                : null;
+            if (!link || !chatHistory.contains(link)) return;
+            event.preventDefault();
+            openMediaModal(link.getAttribute("href"), link.textContent);
+        });
+    }
 });
 
 // ==========================================
@@ -2367,6 +2939,10 @@ async function updateKnowledgeGraphBadge(conversationId = null) {
 async function openKnowledgeGraphModal() {
     const modal = document.getElementById("kg-modal");
     if (!modal) return;
+    if (_kgModalHideTimer) {
+        clearTimeout(_kgModalHideTimer);
+        _kgModalHideTimer = null;
+    }
 
     modal.classList.remove("hidden");
     requestAnimationFrame(() => {
@@ -2386,10 +2962,12 @@ function closeKnowledgeGraphModal() {
     const modal = document.getElementById("kg-modal");
     if (!modal) return;
 
+    if (_kgModalHideTimer) clearTimeout(_kgModalHideTimer);
     closeKgInspector();
     modal.classList.add("opacity-0");
-    setTimeout(() => {
+    _kgModalHideTimer = setTimeout(() => {
         modal.classList.add("hidden");
+        _kgModalHideTimer = null;
     }, 300);
 }
 
@@ -2422,6 +3000,8 @@ async function loadAndRenderGraph() {
 
     if (spinner) spinner.classList.remove("hidden");
     if (emptyState) emptyState.classList.add("hidden");
+    const searchInput = document.getElementById("kg-search-input");
+    if (searchInput) searchInput.value = "";
     closeKgInspector();
 
     try {
@@ -2629,6 +3209,13 @@ function renderVisNetwork(container, rawNodes, rawEdges) {
         kgNetwork.destroy();
     }
 
+    // Re-enable physics for fresh graph layouts so nodes stabilize cleanly instead of stacking
+    kgPhysicsEnabled = true;
+    options.physics.enabled = true;
+    if (typeof updatePhysicsButtonUI === 'function') {
+        updatePhysicsButtonUI();
+    }
+
     kgNetwork = new vis.Network(container, visData, options);
 
     // After stabilization, automatically pause physics to keep layout stable
@@ -2692,7 +3279,7 @@ function openKgNodeInspector(node) {
                     ${node.sources.map(s => `
                         <span class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/5 font-mono text-[10px]">
                             <span class="material-symbols-rounded text-xs text-brand-500">description</span>
-                            ${s}
+                            ${escapeHtml(s)}
                         </span>
                     `).join('')}
                 </div>
@@ -2703,20 +3290,20 @@ function openKgNodeInspector(node) {
     content.innerHTML = `
         <div>
             <div class="flex items-center justify-between mb-1">
-                <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-600 dark:text-brand-400 border border-brand-500/20">${node.group}</span>
-                <span class="text-[11px] font-mono text-slate-500">Degree: ${node.degree}</span>
+                <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-600 dark:text-brand-400 border border-brand-500/20">${escapeHtml(node.group)}</span>
+                <span class="text-[11px] font-mono text-slate-500">Degree: ${escapeHtml(node.degree)}</span>
             </div>
-            <h3 class="text-base font-bold text-slate-900 dark:text-slate-100 font-display break-words">${node.label}</h3>
+            <h3 class="text-base font-bold text-slate-900 dark:text-slate-100 font-display break-words">${escapeHtml(node.label)}</h3>
         </div>
 
         <div class="grid grid-cols-2 gap-2 text-center">
             <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/60 dark:border-white/5">
                 <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 block uppercase">Incoming</span>
-                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${node.in_degree}</span>
+                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${escapeHtml(node.in_degree)}</span>
             </div>
             <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/60 dark:border-white/5">
                 <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 block uppercase">Outgoing</span>
-                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${node.out_degree}</span>
+                <span class="text-sm font-bold text-slate-800 dark:text-slate-200 font-mono">${escapeHtml(node.out_degree)}</span>
             </div>
         </div>
 
@@ -2727,8 +3314,8 @@ function openKgNodeInspector(node) {
             <div class="space-y-1.5 max-h-40 overflow-y-auto pr-1">
                 ${outgoing.length > 0 ? outgoing.map(e => `
                     <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/50 dark:border-white/5 text-[11px]">
-                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${e.predicate}]</span>
-                        <span class="text-slate-700 dark:text-slate-300"> → ${e.to}</span>
+                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${escapeHtml(e.predicate)}]</span>
+                        <span class="text-slate-700 dark:text-slate-300"> → ${escapeHtml(e.to)}</span>
                     </div>
                 `).join('') : '<span class="text-slate-400 italic text-[11px]">No outgoing connections</span>'}
             </div>
@@ -2739,8 +3326,8 @@ function openKgNodeInspector(node) {
             <div class="space-y-1.5 max-h-40 overflow-y-auto pr-1">
                 ${incoming.length > 0 ? incoming.map(e => `
                     <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/50 dark:border-white/5 text-[11px]">
-                        <span class="text-slate-700 dark:text-slate-300">${e.from} → </span>
-                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${e.predicate}]</span>
+                        <span class="text-slate-700 dark:text-slate-300">${escapeHtml(e.from)} → </span>
+                        <span class="font-semibold text-brand-600 dark:text-brand-400">[${escapeHtml(e.predicate)}]</span>
                     </div>
                 `).join('') : '<span class="text-slate-400 italic text-[11px]">No incoming connections</span>'}
             </div>
@@ -2761,9 +3348,9 @@ function openKgEdgeInspector(edge) {
         <div>
             <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20">Relationship</span>
             <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100 font-display mt-2 break-words">
-                ${edge.from}
-                <span class="text-brand-500 block font-normal text-xs my-1">-- [ ${edge.predicate} ] --></span>
-                ${edge.to}
+                ${escapeHtml(edge.from)}
+                <span class="text-brand-500 block font-normal text-xs my-1">-- [ ${escapeHtml(edge.predicate)} ] --></span>
+                ${escapeHtml(edge.to)}
             </h3>
         </div>
 
@@ -2772,7 +3359,7 @@ function openKgEdgeInspector(edge) {
                 <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Source Document</label>
                 <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/5 font-mono text-[11px]">
                     <span class="material-symbols-rounded text-xs text-brand-500">description</span>
-                    ${edge.source_doc}
+                    ${escapeHtml(edge.source_doc)}
                 </span>
             </div>
         ` : ''}
@@ -2781,7 +3368,7 @@ function openKgEdgeInspector(edge) {
             <div>
                 <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Document Chunk Excerpt</label>
                 <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-white/5 text-[11px] text-slate-600 dark:text-slate-300 font-mono leading-relaxed whitespace-pre-wrap">
-                    ${edge.snippet}
+                    ${escapeHtml(edge.snippet)}
                 </div>
             </div>
         ` : ''}
@@ -2796,23 +3383,69 @@ function closeKgInspector() {
     kgSelectedNode = null;
 }
 
+function applyKnowledgeGraphTheme() {
+    if (!kgNetwork || !kgVisNodes || !kgVisEdges) return;
+    const isDarkMode = document.documentElement.classList.contains('dark');
+    const labelColor = isDarkMode ? '#e2e8f0' : '#1e293b';
+    const strokeColor = isDarkMode ? '#0f172a' : '#ffffff';
+    const edgeColor = isDarkMode ? '#64748b' : '#94a3b8';
+    const edgeFontColor = isDarkMode ? '#94a3b8' : '#64748b';
+    const edgeLabelBg = isDarkMode ? '#0f172a' : '#ffffff';
+
+    kgVisNodes.forEach(node => {
+        kgVisNodes.update({
+            id: node.id,
+            font: {
+                ...(node.font || {}),
+                color: labelColor,
+                strokeColor: strokeColor
+            }
+        });
+    });
+
+    kgVisEdges.forEach(edge => {
+        kgVisEdges.update({
+            id: edge.id,
+            color: {
+                ...(edge.color || {}),
+                color: edgeColor
+            },
+            font: {
+                ...(edge.font || {}),
+                color: edgeFontColor,
+                background: edgeLabelBg
+            }
+        });
+    });
+}
+
 function filterGraphBySearch(query) {
     if (!kgNetwork || !kgVisNodes) return;
     const q = (query || "").trim().toLowerCase();
     if (!q) {
+        kgNetwork.unselectAll();
         resetGraphCamera();
         return;
     }
 
     const allNodes = kgVisNodes.get();
-    const match = allNodes.find(n => n.label.toLowerCase().includes(q));
-    if (match) {
-        kgNetwork.focus(match.id, {
-            scale: 1.3,
-            animation: { duration: 400, easingFunction: 'easeInOutQuad' }
-        });
-        kgNetwork.selectNodes([match.id]);
-        openKgNodeInspector(match.raw);
+    const matches = allNodes.filter(n => n.label.toLowerCase().includes(q));
+    if (matches.length > 0) {
+        const matchIds = matches.map(m => m.id);
+        kgNetwork.selectNodes(matchIds);
+        if (matches.length === 1) {
+            kgNetwork.focus(matches[0].id, {
+                scale: 1.3,
+                animation: { duration: 400, easingFunction: 'easeInOutQuad' }
+            });
+            openKgNodeInspector(matches[0].raw);
+        } else {
+            kgNetwork.fit({
+                nodes: matchIds,
+                animation: { duration: 400, easingFunction: 'easeInOutQuad' }
+            });
+            openKgNodeInspector(matches[0].raw);
+        }
     }
 }
 
@@ -2874,9 +3507,17 @@ function askAgentAboutKgEntity() {
     }
 }
 
-// Global escape key listener to close KG modal
+// Global escape key listener to close open modals
 document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+        const mediaModal = document.getElementById("media-modal");
+        if (mediaModal && !mediaModal.classList.contains("hidden")) {
+            closeMediaModal();
+        }
+        const imageModal = document.getElementById("image-modal");
+        if (imageModal && !imageModal.classList.contains("hidden")) {
+            closeImageModal();
+        }
         const modal = document.getElementById("kg-modal");
         if (modal && !modal.classList.contains("hidden")) {
             closeKnowledgeGraphModal();

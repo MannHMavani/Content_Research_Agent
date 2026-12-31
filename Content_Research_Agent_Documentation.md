@@ -1,415 +1,385 @@
-# 🧠 Content Research Agent
+# Content Research Agent
 
-### Intelligent Multimodal Document Research, Powered by AI
-
----
-
-> **One Platform. Any Document. Instant Answers.**
-> Upload your files — PDFs, Word docs, spreadsheets, presentations, images, audio, and video — and get instant, AI-powered research insights with cited, verifiable answers.
+### Multimodal Hybrid GraphRAG & Autonomous Deep Research Platform
 
 ---
 
-## 📋 Executive Summary
+> **One Platform. Any Source. Cited, Multi-Hop Answers.**
+> Ingest files, raw text, web articles, YouTube videos, and GitHub repositories into workspace-scoped Hybrid GraphRAG memory — then run specialized analytical tools or autonomous multi-hop Deep Research with live streaming progress and verifiable citations.
 
-The **Content Research Agent** is a production-ready, AI-powered research platform that transforms how teams interact with their documents and media. Instead of manually reading through hundreds of pages or hours of recordings, users simply upload their content and ask questions in natural language. An intelligent agentic workflow automatically determines the best analytical approach — summarizing, comparing, extracting data, generating insights, or answering questions — and delivers richly formatted, source-cited responses in seconds.
+---
 
-### Who Is This For?
+## Executive Summary
+
+The **Content Research Agent** (`v1.0.0`) is a self-hosted, full-stack AI research platform built with **FastAPI**, **LangGraph**, **PostgreSQL**, **ChromaDB**, and **Groq**. Instead of relying on a single generic prompt or single retrieval method, it combines:
+
+1. **Multi-channel & multimodal ingestion** across 18 file extensions plus Web URLs, YouTube transcripts, and GitHub repositories — backed by SHA-256 deduplication and real-time Server-Sent Events (SSE) progress streaming.
+2. **Hybrid GraphRAG retrieval** fusing ChromaDB semantic vectors (`all-MiniLM-L6-v2`), PostgreSQL `TSVECTOR` keyword ranking, and extracted Knowledge Graph triplets via Reciprocal Rank Fusion (RRF).
+3. **A 13-node LangGraph workflow** that evaluates context adequacy, falls back to Tavily web search when needed, routes queries into 5 specialized single-turn tools (`summarize`, `compare`, `extract`, `insight`, `qa`), or executes an iterative multi-hop **Deep Research** reflection loop.
+4. **Workspace isolation & enterprise auth** via WorkOS AuthKit SSO and HS256 JWT sessions.
+
+### Target Use Cases
 
 | Audience | Use Case |
-|---|---|
-| **Legal Teams** | Rapidly analyze contracts, extract clauses, compare agreements |
-| **Research Analysts** | Summarize whitepapers, extract statistics, cross-reference studies |
-| **Consulting Firms** | Generate insights from client decks, compare proposals, build reports |
-| **Media & Content Teams** | Transcribe & search video/audio, caption images, research footage |
-| **Operations & Finance** | Extract data from spreadsheets, compare financial documents |
-| **Any Knowledge Worker** | Eliminate hours of manual document review |
+| --- | --- |
+| **Engineering & Product Teams** | Ingest GitHub repos, docs, and architecture diagrams for cross-referenced technical research |
+| **Legal & Compliance Teams** | Analyze contracts, extract clauses, and compare agreements in side-by-side tables |
+| **Research Analysts** | Combine whitepapers, web articles, and benchmarks via multi-hop Deep Research |
+| **Media & Content Teams** | Transcribe audio/video via Groq Whisper, caption keyframes, and jump directly to cited timestamps |
+| **Operations & Finance** | Extract metrics and structured tables from Excel spreadsheets, CSVs, and earnings reports |
 
 ---
 
-## 🚀 What It Does — Key Capabilities
+## Core Capabilities
 
-### 1. 📄 Multi-Format Document Ingestion
+### 1. Multi-Channel Ingestion Pipeline
 
-Upload virtually any content type. The platform automatically parses, chunks, and indexes everything for instant retrieval.
+All ingestion endpoints enqueue asynchronous FastAPI `BackgroundTasks` tracked in the PostgreSQL `document_tasks` table and stream real-time stage updates over SSE (`GET /ingestion/stream/{task_id}`).
 
-| Format Category | Supported Types |
-|---|---|
-| **Documents** | PDF, DOCX, TXT, Markdown (.md) |
-| **Presentations** | PPTX (PowerPoint) |
-| **Spreadsheets** | XLSX, XLS (Excel) |
-| **Images** | JPG, JPEG, PNG, WebP |
-| **Audio** | MP3, WAV, M4A |
-| **Video** | MP4, MOV, MKV |
-| **Raw Text** | Paste text directly into the UI |
+| Channel | Endpoint | Behavior |
+| --- | --- | --- |
+| **File Upload** | `POST /ingestion/upload` | Extension allowlist, 100 MB max size (pre- and post-write check), 18 supported extensions |
+| **Paste Text** | `POST /ingestion/paste` | Saves raw text as a timestamped `.txt` file and indexes it |
+| **Web Articles** | `POST /ingestion/url` | SSRF-guarded `httpx` fetch + BeautifulSoup cleanup to structured Markdown (strips scripts, nav, footer, forms, ads) |
+| **YouTube Videos** | `POST /ingestion/youtube` | Fetches metadata via oEmbed; extracts timestamped captions via `youtube-transcript-api` (grouped ~25s / 45 words), falling back to `yt-dlp` audio download (max 25 MB) + Groq Whisper |
+| **GitHub Repos** | `POST /ingestion/github` | Pulls repo metadata (stars, forks, language, topics), `README.md`, recursive file tree preview (up to 40 key paths), and up to 4 extra `.md` docs (capped at 10,000 chars each) |
 
-### 2. 🤖 Intelligent Agentic Workflow (Auto-Routing)
+#### Supported Upload Formats (18 Extensions)
 
-The platform doesn't use a single, generic prompt. It employs a **LangGraph state machine** that dynamically classifies every user query and routes it to a specialized AI tool chain — ensuring the best possible response format every time.
+| Category | Extensions | Loader / Processor |
+| --- | --- | --- |
+| **Documents** | `.pdf`, `.docx`, `.txt`, `.md` | `PyPDFLoader`, `Docx2txtLoader`, `TextLoader` (+ PyMuPDF image pass for PDFs) |
+| **Spreadsheets** | `.csv`, `.xlsx`, `.xls` | `CSVLoader`, `UnstructuredExcelLoader` |
+| **Presentations** | `.pptx` | `UnstructuredPowerPointLoader` |
+| **Images** | `.jpg`, `.jpeg`, `.png`, `.webp` | Multi-tier Vision pipeline (`image_processor.py`) |
+| **Audio** | `.mp3`, `.wav`, `.m4a` | Groq Whisper Large V3 Turbo (`audio_processor.py`) |
+| **Video** | `.mp4`, `.mov`, `.mkv` | FFmpeg dual-stream audio + keyframes (`video_processor.py`) |
 
-```
-                    ┌─────────────────┐
-                    │   User Query    │
-                    └───────┬─────────┘
-                            │
-                    ┌───────▼─────────┐
-                    │    Retrieve     │  ← BM25 Full-Text Search
-                    │   (Context)     │    (SQLite FTS5)
-                    └───────┬─────────┘
-                            │
-                    ┌───────▼─────────┐
-                    │   AI Router     │  ← LLM classifies intent
-                    │  (Classifier)   │
-                    └───────┬─────────┘
-                            │
-          ┌─────────┬───────┼───────┬──────────┐
-          ▼         ▼       ▼       ▼          ▼
-     ┌─────────┐ ┌──────┐ ┌─────┐ ┌────────┐ ┌────┐
-     │Summarize│ │Compare│ │Extract│ │Insight│ │ Q&A│
-     │  Tool   │ │ Tool  │ │ Tool │ │ Tool  │ │Tool│
-     └─────────┘ └──────┘ └─────┘ └────────┘ └────┘
-```
+#### Chunking, Deduplication & Live SSE Stages
 
-#### The 5 Specialized AI Tools
-
-| Tool | What It Does | Example Query |
-|---|---|---|
-| **🔍 Summarizer** | Condenses large volumes of text into digestible overviews with page/timestamp citations | *"Give me a TL;DR of this 200-page report"* |
-| **⚖️ Comparator** | Side-by-side analysis of multiple documents, output as structured Markdown tables | *"Compare pricing across these 3 vendor proposals"* |
-| **📊 Extractor** | Precision data extraction — metrics, lists, tables, specific facts | *"Extract all revenue figures from Q4 earnings"* |
-| **💡 Insight Generator** | Strategic analysis with actionable recommendations | *"What does this data mean for our go-to-market strategy?"* |
-| **❓ Q&A (RAG)** | General factual Q&A grounded strictly in uploaded content | *"What were the key findings on page 42?"* |
-
-### 3. 🎥 Full Multimodal Intelligence
-
-This isn't just a text search tool. The platform **sees images, hears audio, and watches video**.
-
-#### Image Processing
-- **Automatic Visual Captioning** — Uses the Salesforce BLIP model to generate natural language descriptions of uploaded images
-- **Visual Question Answering (VQA)** — Detects people, estimates demographics, identifies settings, and describes objects using the ViLT model
-- Images are indexed and searchable just like text documents
-
-#### Audio Processing
-- **Speech-to-Text Transcription** — Uses Groq's Whisper Large V3 Turbo for near-instant, high-accuracy transcription
-- **Timestamped Chunks** — Transcriptions are segmented with precise timestamps, enabling playback references in responses (e.g., *"As discussed at [01:23]..."*)
-
-#### Video Processing
-- **Dual-Stream Analysis** — Extracts and processes both the audio track (speech-to-text) and visual keyframes (image captioning) independently
-- **Keyframe Extraction** — Samples one frame every 10 seconds using FFmpeg, then describes each frame with BLIP
-- **Rich Citations** — AI responses can cite specific video timestamps AND embed visual keyframes inline
-
-### 4. 💬 Conversational Memory & Session Management
-
-- **Multi-Conversation Support** — Users can create, rename, and manage multiple research sessions
-- **Persistent Chat History** — Every conversation retains full message history; the AI uses prior context for follow-up questions
-- **Per-Conversation Document Scoping** — Files are associated with specific conversations, so different research projects don't interfere
-
-### 5. 🔐 Enterprise-Grade Authentication
-
-- **WorkOS AuthKit Integration** — Single Sign-On (SSO) with enterprise identity providers
-- **JWT Session Management** — Secure, HttpOnly cookie-based sessions with 24-hour expiry
-- **Per-User Data Isolation** — Every conversation and document is scoped to the authenticated user; ownership is verified on every API call
-- **Session Revocation** — Server-side session invalidation on logout via WorkOS
-
-### 6. 🖥️ Built-In Premium Frontend
-
-A polished, dark-mode-first web interface is served directly by the backend — no separate frontend deployment needed.
-
-- **Glassmorphic UI Design** — Modern, premium aesthetic with blur effects and smooth transitions
-- **Dark/Light Mode Toggle** — Respects system preferences with manual override
-- **Inline Media Playback** — Audio/video segments can be played directly from AI citations
-- **Markdown Rendering** — Rich AI responses with tables, bold text, lists, and embedded keyframes
-- **File Management Sidebar** — Upload, view, and delete files per conversation
+- **Text Splitting**: `RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)` after `filter_complex_metadata`.
+- **SHA-256 Deduplication** (`backend/services/deduplication.py`): Checks `Document.metadata_json` in the workspace before enqueueing (zero schema change):
+  - Files: streamed 64 KB chunk SHA-256.
+  - Pasted text: whitespace-normalized UTF-8 SHA-256.
+  - URLs: canonicalized (`youtu.be` / `/shorts/` → `youtube.com/watch?v=...`; GitHub strips `.git` and trailing slashes; standard URLs strip tracking params such as `utm_*`, `fbclid`, `gclid`, `gbraid`, `wbraid`, `msclkid`, `ref`, `si`, `ab_channel`, and sort remaining params) before SHA-256 hashing.
+  - Matching uploads short-circuit immediately with `already_indexed: true` and 0 tokens consumed.
+- **SSE Progress Hub** (`backend/services/progress_manager.py`): In-memory `asyncio.Queue` pub/sub manager with 15-second keepalive heartbeats and automatic TTL pruning (15 min when > 100 cached tasks).
+  - Stages: `QUEUED` (5%) → `EXTRACTING` (20–35%) → `CHUNKING` (45%) → `STORING_DOCS` (60%) → `VECTORIZING` (80%) → `GRAPH_RAG` (92%) → `COMPLETED` (100%) / `FAILED`.
+- **Knowledge Graph Extraction**: Runs asynchronously on the first 4 splits of a document (`text[:500]`, `asyncio.Semaphore(2)`) to extract `(Subject, Predicate, Object)` triplets linked to `chunk_id` and `conversation_id`.
 
 ---
 
-## 🏗️ Architecture & Tech Stack
+### 2. Multimodal Intelligence
 
-### System Architecture Overview
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│                        CLIENT LAYER                          │
-│     Built-in Frontend (HTML/CSS/JS + TailwindCSS)            │
-│     OR External Client (any HTTP client / mobile app)        │
-└──────────────────────┬───────────────────────────────────────┘
-                       │ REST API (JSON)
-┌──────────────────────▼───────────────────────────────────────┐
-│                     APPLICATION LAYER                         │
-│  ┌──────────┐  ┌────────────┐  ┌─────────────┐              │
-│  │ Auth     │  │ Ingestion  │  │ Chat/Tools  │   FastAPI     │
-│  │ Router   │  │ Router     │  │ Router      │   + Uvicorn   │
-│  └────┬─────┘  └─────┬──────┘  └──────┬──────┘              │
-│       │              │                │                      │
-│  ┌────▼─────┐  ┌─────▼──────┐  ┌──────▼──────────────────┐  │
-│  │ WorkOS   │  │ Ingestion  │  │  LangGraph Agent        │  │
-│  │ + JWT    │  │ Service    │  │  ┌──────┐ ┌──────────┐  │  │
-│  │ Auth     │  │            │  │  │Router│→│Tool Chain│  │  │
-│  └──────────┘  │ ┌────────┐ │  │  └──────┘ └──────────┘  │  │
-│                │ │Text    │ │  └──────────────────────────┘  │
-│                │ │Splitter│ │                                 │
-│                │ └────────┘ │                                 │
-│                │ ┌────────┐ │                                 │
-│                │ │Multi-  │ │                                 │
-│                │ │modal   │ │                                 │
-│                │ │Pipeline│ │                                 │
-│                │ └────────┘ │                                 │
-│                └────────────┘                                 │
-└──────────────────────┬───────────────────────────────────────┘
-                       │
-┌──────────────────────▼───────────────────────────────────────┐
-│                      DATA LAYER                               │
-│  ┌───────────────┐  ┌──────────────┐  ┌──────────────────┐  │
-│  │ SQLite + FTS5 │  │ File Storage │  │ Extracted Frames │  │
-│  │ (Documents,   │  │ (Uploads)    │  │ (Keyframes)      │  │
-│  │  Conversations,│  │              │  │                  │  │
-│  │  Messages)    │  │              │  │                  │  │
-│  └───────────────┘  └──────────────┘  └──────────────────┘  │
-└──────────────────────────────────────────────────────────────┘
-                       │
-┌──────────────────────▼───────────────────────────────────────┐
-│                   EXTERNAL SERVICES                           │
-│  ┌────────────────┐  ┌──────────────────┐  ┌──────────────┐ │
-│  │ Groq API       │  │ Groq Whisper API │  │ WorkOS       │ │
-│  │ (Llama 3.3 70B)│  │ (Speech-to-Text) │  │ (Auth/SSO)   │ │
-│  └────────────────┘  └──────────────────┘  └──────────────┘ │
-│  ┌───────────────────────────────────────┐                   │
-│  │ Local HuggingFace Models              │                   │
-│  │ • BLIP (Image Captioning)             │                   │
-│  │ • ViLT (Visual Q&A)                   │                   │
-│  └───────────────────────────────────────┘                   │
-└──────────────────────────────────────────────────────────────┘
-```
-
-### Technology Stack
-
-| Layer | Technology | Purpose |
-|---|---|---|
-| **Web Framework** | FastAPI + Uvicorn | High-performance async REST API server |
-| **AI Orchestration** | LangChain + LangGraph | Agentic workflow graph, prompt chains, and tool routing |
-| **LLM Provider** | Groq (Llama 3.3 70B) | Ultra-fast inference (~100 tok/s) for all text analysis |
-| **Speech-to-Text** | Groq Whisper Large V3 Turbo | Audio/video transcription |
-| **Image Understanding** | Salesforce BLIP + ViLT | Local captioning and visual Q&A (no API costs) |
-| **Database** | SQLite + FTS5 | Document storage, full-text BM25 search, conversations |
-| **Authentication** | WorkOS AuthKit + PyJWT | Enterprise SSO, session management |
-| **Document Parsing** | PyPDF, Docx2txt, Unstructured | Multi-format document loading |
-| **Video Processing** | FFmpeg | Audio extraction, keyframe sampling |
-| **Frontend** | HTML + TailwindCSS + Vanilla JS | Zero-dependency, self-hosted UI |
+- **Images (`backend/services/multimodal/image_processor.py`)**
+  - **Tier 1 (Primary)**: Google Gemini Vision via the `google-genai` SDK, trying `gemini-3.7-flash` → `gemini-2.5-flash-lite` → `gemini-3.6-flash` with streaming collection at `temperature=0.1`.
+  - **Tier 2 (Offline Fallback)**: Native Apple Vision OCR (`ocrmac`, filtering `confidence > 0.35`) when `GEMINI_API_KEY` is absent or unavailable — zero API cost.
+  - **Legacy Compatibility**: `get_vision_llm()` / `get_captioner()` retain Groq Vision (`VISION_MODEL`, default `llama-3.2-90b-vision-preview`) support.
+- **PDF Visual Extraction (`backend/services/ingestion.py`)**
+  - Uses PyMuPDF (`fitz`) to extract up to 8 deduplicated embedded images (≥ 50×50 px, skipping repeated xrefs/icons) per PDF and captions them in parallel (`ThreadPoolExecutor(max_workers=min(4, count))`).
+- **Audio (`backend/services/multimodal/audio_processor.py`)**
+  - Calls Groq's `/openai/v1/audio/transcriptions` endpoint using `whisper-large-v3-turbo` with `response_format=verbose_json`.
+  - Groups segments into semantic chunks (~3 segments or ≥ 400 chars) tagged with `MM:SS` timestamps and `start_seconds`.
+- **Video (`backend/services/multimodal/video_processor.py`)**
+  - Extracts mono 16 kHz WAV audio with FFmpeg (`/opt/homebrew/bin/ffmpeg`) and transcribes it via `process_audio_file`.
+  - Extracts keyframes at `fps=1/10` (1 frame every 10 seconds) into `backend/storage/extracted_frames/` and captions up to 3 keyframes concurrently via the multi-tier vision pipeline, storing URLs like `/storage/extracted_frames/<filename>`.
 
 ---
 
-## 🔌 REST API Reference
+### 3. Hybrid GraphRAG Memory & Retrieval
 
-All endpoints (except `/auth/*`) require authentication via session cookie.
+Implemented in `backend/database/retriever.py` (`HybridRetriever`), `backend/database/vector_db.py`, and `backend/database/database.py`:
 
-### Authentication
+1. **Semantic Vector Search (ChromaDB)**: Local HuggingFace `all-MiniLM-L6-v2` embeddings persisted in `backend/storage/local_db/chroma_db`, isolated per workspace collection (`workspace_{id}`). Retrieves top `k=5`.
+2. **Keyword Full-Text Search (PostgreSQL `TSVECTOR`)**: Documents store `func.to_tsvector('english', content)` and are queried using `ts_rank_cd` with OR-joined tokens (`|`). Falls back to the most recent workspace documents if no keyword match is found.
+3. **Reciprocal Rank Fusion (RRF)**: Combines vector and keyword lists using `score += 1.0 / (60 + rank + 1)` and returns the top `k=5` unique chunks.
+4. **GraphRAG Context Injection**: Matches query tokens (`len >= 3`) via `ILIKE` against `knowledge_graph.subject` and `knowledge_graph.object` (up to 10 triplets per retrieval) and prepends them as a synthetic `"Knowledge Graph"` document.
+
+---
+
+### 4. 13-Node LangGraph Agentic Workflow
+
+Defined in `backend/agent/workflow.py` and implemented in `backend/agent/nodes.py` + `backend/agent/tools.py`.
+
+```text
+                       ┌──────────────────┐
+                       │     retrieve     │  ← HybridRetriever (Chroma + Postgres FTS + RRF + GraphRAG)
+                       └────────┬─────────┘
+                                │
+                       ┌────────▼─────────┐
+                       │ evaluate_context │  ← Local docs present? Web search requested? Deep Research?
+                       └────────┬─────────┘
+                   needs_search │ otherwise
+                  ┌─────────────┴─────────────┐
+                  ▼                           │
+         ┌─────────────────┐                  │
+         │   web_search    │ (Tavily, max 5)  │
+         └────────┬────────┘                  │
+                  └─────────────┬─────────────┘
+                                ▼
+                       ┌──────────────────┐
+                       │      router      │  ← 0ms keyword heuristics + LLM JSON fallback
+                       └────────┬─────────┘
+      ┌─────────┬─────────┬─────┴───┬─────────┬────────────────────────┐
+      ▼         ▼         ▼         ▼         ▼                        ▼
+┌───────────┐┌───────┐┌───────┐┌─────────┐┌───────┐          ┌───────────────────┐
+│ summarize ││compare││extract││ insight ││  qa   │          │ query_decomposer  │
+└─────┬─────┘└───┬───┘└───┬───┘└────┬────┘└───┬───┘          └─────────┬─────────┘
+      │          │        │         │         │                        │
+      │          │        │         │         │                        ▼
+      │          │        │         │         │              ┌───────────────────────┐
+      │          │        │         │         │        ┌────►│ parallel_investigator │
+      │          │        │         │         │        │     │ (Hybrid + Tavily)     │
+      │          │        │         │         │        │     └───────────┬───────────┘
+      │          │        │         │         │        │                 │
+      │          │        │         │         │   continue               ▼
+      │          │        │         │         │  (max 2 hops)   ┌────────────────┐
+      │          │        │         │         │        └────────┤  gap_analyzer  │
+      │          │        │         │         │                 └────────┬───────┘
+      │          │        │         │         │                          │ complete
+      │          │        │         │         │                          ▼
+      │          │        │         │         │                 ┌──────────────────┐
+      │          │        │         │         │                 │ deep_synthesizer │
+      │          │        │         │         │                 └────────┬─────────┘
+      └──────────┴────────┴────┬────┴─────────┴──────────────────────────┘
+                               ▼
+                              END
+```
+
+#### Single-Turn Specialized Tools
+
+| Tool | Purpose | Special Formatting |
+| --- | --- | --- |
+| **Summarizer** | Digests large text/media collections | Page numbers, `[Play segment](media://filename#t=seconds)`, exact keyframe URLs |
+| **Comparator** | Cross-document side-by-side analysis | Balanced Markdown tables with consistent `• ` bullets and `(KG: Subject → Object)` |
+| **Extractor** | Targeted data points, metrics, tables | Strict extraction without conversational filler |
+| **Insight Generator** | Strategic analysis and recommendations | Respects explicit length constraints & document filters |
+| **Q&A (RAG)** | Grounded factual answers | Verbatim quotes, citations, concise replies to greetings |
+
+#### Autonomous Deep Research Loop
+
+- **`query_decomposer`**: Splits an open-ended topic into 2–4 orthogonal sub-questions spanning internal docs/KG, external benchmarks, and trade-offs/risks.
+- **`parallel_investigator`**: Runs `asyncio.gather` across all sub-questions, querying local Hybrid GraphRAG and Tavily (`max_results=3` per sub-question) in parallel and deduplicating evidence.
+- **`gap_analyzer`**: Checks evidence completeness (≥ 80% stops; otherwise generates 1–2 follow-up queries). Hard-capped at `max_hops=2`.
+- **`deep_synthesizer`**: Produces a 5-section executive briefing report (Executive Summary, In-Depth Analysis, Comparative Trade-Off Matrix, Source Evidence, Strategic Recommendations). Uses `budget_and_deduplicate_evidence` (`max_chars=7500`) to stay under Groq TPM limits, and automatically retries with `max_chars=4000`, `max_tokens=1500`, and `openai/gpt-oss-20b` on HTTP 413 / rate-limit errors.
+- **Live Step Events**: Each node dispatches custom `research_step` events streamed over `WS /tools/ws/chat` (with `on_chain_start` fallback titles).
+
+#### LLM Factory & Auto-Titling
+
+- **`backend/services/llm.py`**: `ChatGroq` factory defaulting to `LLM_MODEL` (`openai/gpt-oss-120b`), `temperature=0`, `max_retries=2`, `max_tokens=2048`. Automatically sets `reasoning_format="hidden"` for Qwen/DeepSeek model names, and `parse_llm_json` strips `<think>...</think>` blocks.
+- **`backend/services/auto_titling.py`**: Generates crisp 3–5 word Title Case conversation names on the first exchange using `openai/gpt-oss-20b` (`max_tokens=250`, 2.5s timeout, deterministic word-extraction fallback).
+
+---
+
+### 5. System Architecture
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│                            CLIENT LAYER                              │
+│   Built-in Single-Page UI (frontend/index.html + frontend/script.js) │
+│   TailwindCSS • Marked.js • Vis-Network • Motion • SweetAlert2       │
+└──────────────────┬──────────────────────────┬────────────────────────┘
+                   │ REST + SSE               │ WebSocket (/tools/ws/chat)
+┌──────────────────▼──────────────────────────▼────────────────────────┐
+│                       FASTAPI APPLICATION LAYER                      │
+│  ┌──────────────┐  ┌────────────────────┐  ┌──────────────────────┐  │
+│  │ auth_router  │  │  ingestion_router  │  │     chat_router      │  │
+│  │   (/auth/*)  │  │   (/ingestion/*)   │  │      (/tools/*)      │  │
+│  └──────┬───────┘  └─────────┬──────────┘  └──────────┬───────────┘  │
+│         │                    │                        │              │
+│  WorkOS AuthKit      Background Worker       13-Node LangGraph       │
+│  + HS256 JWT         + SHA-256 Dedup         + HybridRetriever       │
+│                      + SSE Progress Hub      + Auto-Titling          │
+│                      + Web/YT/GH Extractors  + KG Read API           │
+│                      + Multimodal Pipeline                           │
+└─────────┬────────────────────┬────────────────────────┬──────────────┘
+          │                    │                        │
+┌─────────▼────────────────────▼────────────────────────▼──────────────┐
+│                             DATA LAYER                               │
+│  PostgreSQL (asyncpg + Alembic)       ChromaDB (persistent)          │
+│  • users, workspaces                  • workspace_{id} collections   │
+│  • conversations, messages            • all-MiniLM-L6-v2 embeddings  │
+│  • documents (JSON + TSVECTOR)                                       │
+│  • knowledge_graph (triplets)         Local File Storage (/storage)  │
+│  • document_tasks (status tracking)   • uploads/, extracted_frames/  │
+└──────────────────────────────┬───────────────────────────────────────┘
+                               │
+┌──────────────────────────────▼───────────────────────────────────────┐
+│                   EXTERNAL & LOCAL AI SERVICES                       │
+│  • Groq API: openai/gpt-oss-120b, openai/gpt-oss-20b,                │
+│              whisper-large-v3-turbo (+ legacy Vision helper)         │
+│  • Google Gemini Vision: gemini-3.7-flash → 2.5-flash-lite → 3.6     │
+│  • Offline Local OCR: Native Apple Vision (ocrmac)                   │
+│  • Tavily Search API: Live web fallback & Deep Research              │
+│  • WorkOS AuthKit: Enterprise SSO & session revocation               │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Database Schema (PostgreSQL + Alembic)
+
+Managed via Alembic migrations in `alembic/versions/`:
+- `df42c8ff7c6f_initial_schema.py` — core tables
+- `e8c91a72b3d4_add_document_tasks.py` — async ingestion tracking
+
+| Table | Key Columns | Purpose |
+| --- | --- | --- |
+| `users` | `id`, `workos_id` (unique), `email` (unique), `first_name`, `last_name`, `created_at` | Authenticated user accounts synced from WorkOS |
+| `workspaces` | `id`, `name`, `owner_id` (FK `users`) | Tenant isolation boundary (personal workspace auto-created on first login) |
+| `conversations` | `id`, `workspace_id` (FK), `title`, `created_at`, `updated_at` | Research sessions (auto-titled after first query) |
+| `messages` | `id`, `conversation_id` (FK), `role`, `content`, `timestamp` | Persistent user/bot message history |
+| `documents` | `id`, `workspace_id` (FK), `content`, `metadata_json` (JSON), `search_vector` (`TSVECTOR`) | Indexed text/multimodal chunks + SHA-256 hash & media metadata |
+| `knowledge_graph` | `id`, `conversation_id` (FK), `subject`, `predicate`, `object`, `chunk_id` (FK `documents`, `SET NULL`) | GraphRAG triplets linked back to source chunks |
+| `document_tasks` | `id`, `workspace_id` (FK), `conversation_id` (FK, `SET NULL`), `filename`, `status`, `error_message`, `chunks_processed` | Background ingestion task status (`PENDING`, `PROCESSING`, `COMPLETED`, `FAILED`) |
+
+ChromaDB persists separately at `backend/storage/local_db/chroma_db` with one collection per workspace (`workspace_{id}`).
+
+---
+
+## API Reference
+
+All endpoints except `/auth/*`, `/`, `/static/*`, `/favicon.ico`, and `/storage/*` require a valid JWT session. `get_current_user` checks, in order: `session_token` HttpOnly cookie, `Authorization: Bearer <token>` header, and `?token=` query param (for SSE `EventSource`). WebSocket authentication (`get_current_user_ws`) validates the `session_token` cookie.
+
+### Authentication (`/auth`)
 
 | Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/auth/login` | Redirects to WorkOS SSO login |
-| `GET` | `/auth/callback` | OAuth callback — sets session cookie |
-| `GET` | `/auth/me` | Returns current authenticated user |
-| `GET` | `/auth/logout` | Revokes session and clears cookie |
+| --- | --- | --- |
+| `GET` | `/auth/login` | Redirects to WorkOS AuthKit SSO login |
+| `GET` | `/auth/callback` | Exchanges auth code, syncs user/workspace, sets 24h HttpOnly `session_token` cookie |
+| `GET` | `/auth/me` | Returns authenticated user claims (excluding internal `workos_session_id`) |
+| `GET` | `/auth/logout` | Revokes WorkOS session server-side, clears cookie, redirects to `/` |
 
-### Document Ingestion
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/ingestion/upload` | Upload a file (PDF, DOCX, image, audio, video, etc.) |
-| `POST` | `/ingestion/paste` | Index raw pasted text content |
-| `DELETE` | `/ingestion/file?filename=X` | Remove a specific file and its index |
-| `POST` | `/ingestion/reset` | Clear all indexed data for a conversation |
-| `GET` | `/ingestion/files/{conversation_id}` | List all files in a conversation |
-
-### Research & Chat
+### Ingestion & Progress (`/ingestion`)
 
 | Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/tools/chat` | **Auto-routed** query — AI chooses the best tool |
-| `POST` | `/tools/summarize` | Force the Summarizer tool |
-| `POST` | `/tools/compare` | Force the Comparator tool |
-| `POST` | `/tools/extract` | Force the Extractor tool |
-| `POST` | `/tools/insight` | Force the Insight Generator |
+| --- | --- | --- |
+| `POST` | `/ingestion/upload` | Upload a supported file (multipart form: `file`, optional `conversation_id`) |
+| `POST` | `/ingestion/paste` | Index raw text (`PasteRequest`: `text`, `filename`, optional `conversation_id`) |
+| `POST` | `/ingestion/url` | Scrape & index a public web article (`UrlIngestRequest`) |
+| `POST` | `/ingestion/youtube` | Extract & index a YouTube transcript (`YouTubeIngestRequest`) |
+| `POST` | `/ingestion/github` | Ingest a public GitHub repo's README, tree & docs (`GitHubIngestRequest`) |
+| `GET` | `/ingestion/status/{task_id}` | Poll background task status from PostgreSQL |
+| `GET` | `/ingestion/stream/{task_id}` | Stream live SSE progress (`progress`, `complete`, `error`, `: keepalive`) |
+| `GET` | `/ingestion/files/{conversation_id}` | List active filenames in a conversation |
+| `DELETE` | `/ingestion/file` | Remove file from disk, PostgreSQL, Knowledge Graph & ChromaDB (`filename`, optional `conversation_id`) |
+| `POST` | `/ingestion/reset` | Clear uploaded files, PostgreSQL docs/KG & ChromaDB collection for workspace |
 
-### Conversations
+### Research Tools, Conversations & Knowledge Graph (`/tools`)
 
 | Method | Endpoint | Description |
-|---|---|---|
+| --- | --- | --- |
+| `WS` | `/tools/ws/chat` | Real-time streaming chat & Deep Research (`start`, `research_step`, `chunk`, `title_updated`, `end`, `error`) |
+| `POST` | `/tools/chat` | Auto-routed research query (`ChatRequest`: `message`, optional `conversation_id`, optional `mode`) |
+| `POST` | `/tools/deep-research` | Force autonomous multi-hop Deep Research (`max_hops=2`) |
+| `POST` | `/tools/summarize` | Force Summarizer tool |
+| `POST` | `/tools/compare` | Force Comparator tool |
+| `POST` | `/tools/extract` | Force Extractor tool |
+| `POST` | `/tools/insight` | Force Insight Generator tool |
 | `POST` | `/tools/conversations` | Create a new conversation |
-| `GET` | `/tools/conversations` | List all conversations for the user |
-| `GET` | `/tools/conversations/{id}` | Get message history |
-| `PUT` | `/tools/conversations/{id}` | Rename a conversation |
-| `DELETE` | `/tools/conversations/{id}` | Delete a conversation |
+| `GET` | `/tools/conversations` | List workspace conversations (ordered by `updated_at DESC`) |
+| `GET` | `/tools/conversations/{conv_id}` | Fetch conversation message history |
+| `PUT` | `/tools/conversations/{conv_id}` | Rename a conversation |
+| `DELETE` | `/tools/conversations/{conv_id}` | Delete conversation, messages, KG triplets, Chroma records & unreferenced uploads |
+| `GET` | `/tools/graph` | Read-only Knowledge Graph payload (`nodes`, `edges`, `stats`), optional `?conversation_id=` |
 
-### Interactive API Docs
-A fully interactive **Swagger UI** is auto-generated at: `http://localhost:8000/docs`
+### Media Serving & Docs
 
----
-
-## 🔑 Key Differentiators
-
-### Why This Agent — Not Just ChatGPT?
-
-| Feature | Generic ChatGPT | **Content Research Agent** |
-|---|---|---|
-| **Data Grounding** | Answers from training data (may hallucinate) | Answers **only** from your uploaded content, with citations |
-| **Multimodal** | Text-only input/output | Processes images, audio, video alongside text |
-| **Specialized Tools** | One-size-fits-all responses | 5 purpose-built tools auto-selected per query |
-| **Data Privacy** | Your data goes to OpenAI | Self-hosted, your data stays on your infrastructure |
-| **Document Memory** | Conversation limit, no persistent docs | Persistent document index across sessions |
-| **Structured Output** | Freeform text | Tables, lists, cited summaries, embedded media |
-| **Enterprise Auth** | API key sharing | SSO via WorkOS, per-user isolation |
-
-### Technical Advantages
-
-- ⚡ **Near-Instant Inference** — Groq's custom LPU hardware delivers ~100 tokens/second with Llama 3.3 70B, making responses feel real-time
-- 🔎 **Vectorless Architecture** — Uses SQLite FTS5 (BM25) instead of vector embeddings, eliminating embedding API costs and cold-start latency
-- 🏠 **Self-Hosted & Private** — Deploy on your own infrastructure; documents never leave your servers
-- 🧩 **API-First Design** — Every capability is accessible via REST API, enabling integration with existing tools and workflows
-- 🖼️ **Local Vision Models** — Image captioning and VQA run locally via HuggingFace Transformers — no per-image API charges
-- 📦 **Zero-Infrastructure Database** — SQLite requires no database server setup, reducing operational complexity
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `GET` | `/` | Serves `frontend/index.html` |
+| `GET` | `/static/*` | Serves static frontend assets |
+| `GET` | `/storage/{path:path}` | Serves uploaded media & extracted keyframes with path traversal guard and normalized fuzzy-match fallback |
+| `GET` | `/docs` | Interactive OpenAPI / Swagger UI |
 
 ---
 
-## 📂 Project Structure
+## Frontend Highlights
 
-```
-Content_Research_Agent/
-├── main.py                          # Application entry point & server config
-├── requirements.txt                 # Python dependencies
-├── .env                             # API keys (GROQ_API_KEY, WorkOS keys)
-│
-├── backend/
-│   ├── agent/
-│   │   ├── workflow.py              # LangGraph state machine definition
-│   │   ├── nodes.py                 # Graph node implementations (router, retrieve, tools)
-│   │   └── tools.py                 # Specialized LLM prompt chains (5 tools)
-│   ├── config/
-│   │   └── settings.py              # Global configuration & directory paths
-│   ├── database/
-│   │   ├── database.py              # SQLite operations (CRUD, FTS5 search)
-│   │   └── retriever.py             # LangChain-compatible retriever interface
-│   ├── models/
-│   │   └── state.py                 # LangGraph agent state definition
-│   ├── routers/
-│   │   ├── auth_router.py           # WorkOS authentication endpoints
-│   │   ├── ingestion_router.py      # File upload & text paste endpoints
-│   │   └── chat_router.py           # Research tools & conversation endpoints
-│   ├── schemas/
-│   │   └── api_models.py            # Pydantic request/response models
-│   ├── services/
-│   │   ├── ingestion.py             # Document processing pipeline
-│   │   ├── llm.py                   # LLM factory (Groq/ChatGroq)
-│   │   └── multimodal/
-│   │       ├── image_processor.py   # BLIP captioning + ViLT VQA pipeline
-│   │       ├── audio_processor.py   # Groq Whisper transcription pipeline
-│   │       └── video_processor.py   # FFmpeg extraction + dual-stream processing
-│   └── utils/
-│       ├── dependencies.py          # FastAPI dependency injection (auth)
-│       ├── exceptions.py            # Global exception handlers
-│       └── responses.py             # Standardized API response builder
-│
-├── frontend/
-│   ├── index.html                   # Complete UI (HTML + embedded CSS)
-│   └── script.js                    # Frontend application logic
-│
-└── storage/                         # Runtime data (gitignored)
-    ├── uploads/                     # Raw uploaded files
-    ├── local_db/                    # SQLite database
-    ├── extracted_frames/            # Video keyframe images
-    └── temp/                        # Temporary processing files
-```
+- **Apple Minimalist Glassmorphic UI** (`frontend/index.html`, `frontend/script.js`): Dark/light mode toggle, drag-and-drop upload overlay, responsive sidebar, Markdown rendering (`marked`), animations (`motion`), and dialogs (`sweetalert2`).
+- **Multi-Channel Ingestion Panels**: Tabbed switcher for `File`, `Web`, `YouTube`, and `GitHub` plus raw text paste box.
+- **Active Ingestions Tray**: Live SSE-driven pipeline stepper with progress shimmer, elapsed timer, and completion/duplicate notices.
+- **Interactive Knowledge Graph Modal** (`vis-network`): Toggle between `Chat` and `Workspace` scopes, search entities, filter by predicate, freeze/unfreeze physics, inspect node connectivity and source snippets in a slide-over drawer, and trigger an "Ask AI" query directly on any entity.
+- **Multimodal Playback**: Inline `media://` timestamp links jump audio/video playback; clicking keyframe images opens a full-screen modal.
+- **Deep Research Stepper**: Renders live `research_step` events received over WebSocket as the graph decomposes, investigates, reflects, and synthesizes.
 
 ---
 
-## 🚀 Getting Started
-
-### Prerequisites
-- Python 3.12+
-- FFmpeg (for video/audio processing)
-- Groq API Key ([console.groq.com](https://console.groq.com))
-- WorkOS Account (for authentication)
-
-### Quick Start
-
-```bash
-# 1. Clone & setup
-git clone https://github.com/mannmavani1/Content_Research_Agent.git
-cd Content_Research_Agent
-python -m venv venv && source venv/bin/activate
-
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. Configure keys
-echo "GROQ_API_KEY=your_key_here" > .env
-echo "WORKOS_API_KEY=your_key" >> .env
-echo "WORKOS_CLIENT_ID=your_client_id" >> .env
-
-# 4. Launch
-uvicorn main:app --reload
-```
-
-Access the application at **http://localhost:8000**
-
----
-
-## 📊 How A Typical Research Session Works
+## Typical Research & Deep Research Flow
 
 ```mermaid
 sequenceDiagram
     participant User
-    participant Frontend
-    participant API
-    participant Agent
-    participant Database
+    participant UI as Frontend (JS)
+    participant API as FastAPI
+    participant Worker as Ingestion Worker
+    participant DB as PostgreSQL + ChromaDB
+    participant Agent as LangGraph Agent
 
-    User->>Frontend: Uploads "Q4_Report.pdf"
-    Frontend->>API: POST /ingestion/upload
-    API->>Database: Parse → Chunk → Index (FTS5)
-    API-->>Frontend: ✅ "42 chunks indexed"
+    User->>UI: Uploads file / pastes URL / YT / GitHub
+    UI->>API: POST /ingestion/*
+    API->>DB: SHA-256 duplicate check
+    API->>DB: Create document_tasks row (PENDING)
+    API-->>UI: { task_id, status: "PENDING" }
+    UI->>API: GET /ingestion/stream/{task_id} (SSE)
+    API-->>Worker: Run background ingestion
+    Worker->>DB: Store chunks (TSVECTOR) + Chroma vectors + KG triplets
+    Worker-->>UI: SSE events (EXTRACTING → ... → GRAPH_RAG → COMPLETED)
 
-    User->>Frontend: "What were the top 3 revenue drivers?"
-    Frontend->>API: POST /tools/chat
-    API->>Agent: Invoke LangGraph
-    Agent->>Database: BM25 search → retrieve top-5 chunks
-    Agent->>Agent: Router classifies → "extract"
-    Agent->>Agent: Extractor chain generates response
-    Agent-->>API: Cited answer with page references
-    API-->>Frontend: Render Markdown response
-    Frontend-->>User: Formatted table with citations
+    User->>UI: Sends Deep Research query
+    UI->>API: WS /tools/ws/chat { mode: "deep_research" }
+    API->>Agent: astream_events(research_agent)
+    Agent->>Agent: query_decomposer (2-4 sub-questions)
+    Agent->>DB: parallel_investigator (Hybrid RRF + GraphRAG + Tavily)
+    Agent->>Agent: gap_analyzer (loops up to 2 hops if needed)
+    Agent-->>UI: research_step + streamed chunk tokens + title_updated
+    UI-->>User: Cited briefing report + interactive KG + inline media
 ```
 
 ---
 
-## 💼 Deployment Options
+## Security & Operational Notes
 
-| Option | Description |
-|---|---|
-| **Local / Dev** | `uvicorn main:app --reload` on any machine with Python 3.12+ |
-| **Docker** | Containerize with a simple Dockerfile (SQLite file-based, no external DB) |
-| **Cloud VM** | Deploy to any cloud provider (AWS EC2, GCP Compute, Azure VM) |
-| **Enterprise** | Deploy behind your corporate firewall for maximum data privacy |
-
-> **Note**: Because the platform uses SQLite (file-based) and local HuggingFace models, there is **no need** for a separate database server, vector store service, or embedding API — dramatically reducing infrastructure complexity and cost.
-
----
-
-## 🛡️ Security Highlights
-
-- ✅ Enterprise SSO via WorkOS AuthKit
-- ✅ JWT-based session management with HttpOnly cookies
-- ✅ Per-user data isolation with ownership verification on every request
-- ✅ Path traversal protection on file serving endpoints
-- ✅ Server-side session revocation on logout
-- ✅ Self-hosted — data never leaves your infrastructure
-- ✅ No data sent to OpenAI — uses Groq (Llama, open-weight model)
+- **Authentication**: WorkOS AuthKit SSO + HS256 JWT in `HttpOnly`, `SameSite=Lax` cookie (24h TTL) with server-side WorkOS session revocation on logout.
+- **Startup Secret Guard**: `settings.validate_secrets()` halts startup with `RuntimeError` if `JWT_SECRET_KEY` is unset, equals the sentinel placeholder, or is shorter than 32 characters.
+- **Tenant Isolation**: Every workspace/conversation query and deletion verifies `workspace_id` ownership against the JWT payload.
+- **SSRF Guard** (`backend/utils/ssrf_guard.py`): Rejects non-HTTP(S) schemes, blocked metadata/internal hostnames (`localhost`, `169.254.169.254`, `metadata.google.internal`, `100.100.100.200`, `.local`, `.internal`), and DNS-resolved private, loopback, link-local, multicast, reserved, or unspecified IPs.
+- **Path Traversal Guard**: `serve_storage_file` validates canonical paths stay inside `settings.STORAGE_DIR` (returning HTTP 403 otherwise).
+- **Upload Limits**: Extension allowlist + 100 MB limit checked both pre-write and post-write.
+- **Known Configuration Caveats**:
+  - `main.py` currently configures CORS with `allow_origins=["*"]` rather than reading `ALLOWED_ORIGINS` from `.env` — tighten this before production exposure.
+  - `backend/services/multimodal/video_processor.py` invokes FFmpeg via `/opt/homebrew/bin/ffmpeg` (macOS Homebrew path); adjust for Linux/container deployments.
+  - `GET /storage/{path:path}` does not enforce JWT cookie auth so inline media/keyframes load seamlessly; keep that in mind if serving sensitive files in multi-tenant production.
 
 ---
 
-## 📌 Version
+## Quick Start
 
-**v1.0.0** — Production-ready release with full multimodal support, enterprise authentication, and agentic research workflow.
+```bash
+# 1. Clone and activate virtual environment
+git clone https://github.com/mannmavani1/Content_Research_Agent.git
+cd Content_Research_Agent
+python -m venv .venv && source .venv/bin/activate
+
+# 2. Install dependencies
+pip install -r requirements.txt
+
+# 3. Configure environment
+cp .env.example .env
+# Populate GROQ_API_KEY, DB_URL, WORKOS_CLIENT_ID, WORKOS_API_KEY,
+# JWT_SECRET_KEY (openssl rand -hex 32), plus optional GEMINI_API_KEY / TAVILY_API_KEY
+
+# 4. Apply PostgreSQL migrations
+alembic upgrade head
+
+# 5. Run the server
+uvicorn main:app --reload
+```
+
+Open `http://localhost:8000` for the UI or `http://localhost:8000/docs` for interactive API docs.
 
 ---
 
-*Built with ❤️ using FastAPI, LangGraph, Groq, and open-source AI models.*
+## Version
+
+**v1.0.0** — Multimodal Hybrid GraphRAG platform with multi-channel ingestion, real-time SSE progress streaming, SHA-256 deduplication, smart auto-titling, interactive Knowledge Graph visualization, WorkOS AuthKit SSO, and autonomous multi-hop Deep Research.

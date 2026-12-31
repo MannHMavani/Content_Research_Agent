@@ -2,19 +2,22 @@ import os
 import re
 import json
 import asyncio
-from typing import Literal, List, Dict, Any
+import logging
+from typing import List
+from urllib.parse import quote
 from tavily import TavilyClient
-from langgraph.graph import StateGraph, END
 from langchain_core.callbacks.manager import adispatch_custom_event
+from backend.config.settings import settings
 from backend.models.state import AgentState
 from backend.database.retriever import get_retriever
 from backend.agent.tools import (
-    summarizer_chain, qa_chain, comparator_chain, 
+    summarizer_chain, qa_chain, comparator_chain,
     extractor_chain, insight_chain, deep_research_chain
 )
 from backend.services.llm import get_llm
 from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import JsonOutputParser
+
+logger = logging.getLogger(__name__)
 
 async def safe_dispatch_step(step_id: str, title: str, detail: str, status: str):
     """Safely dispatches a custom research step event for real-time UI streaming."""
@@ -58,6 +61,36 @@ async def execute_web_search(query: str, max_results: int = 3) -> List[str]:
         print(f"Web search failed for '{query}': {e}")
         return []
 
+def _format_bounded_chat_history(messages, max_messages: int = 8, max_chars: int = 2400) -> str:
+    """Formats recent chat messages within a strict character budget to prevent TPM overflow."""
+    if not messages:
+        return "No previous chat history."
+    role_map = {"human": "User", "ai": "AI", "system": "System"}
+    lines: List[str] = []
+    total = 0
+    for msg in reversed(list(messages)[-max_messages:]):
+        content = str(getattr(msg, "content", "") or "").strip()
+        if not content:
+            continue
+        role = role_map.get(getattr(msg, "type", ""), "AI")
+        prefix = f"{role}: "
+        # Strictly enforce max_chars even for a single message
+        remaining = max_chars - total - len(prefix) - 1
+        if remaining <= 20:
+            if lines:
+                break
+            remaining = max(1, max_chars - len(prefix) - 1)
+        cap = min(600, remaining)
+        if len(content) > cap:
+            content = content[: max(1, cap - 3)] + "..."
+        line = f"{prefix}{content}\n"
+        if lines and total + len(line) > max_chars:
+            break
+        lines.append(line)
+        total += len(line)
+    return "".join(reversed(lines)) if lines else "No previous chat history."
+
+
 def budget_and_deduplicate_evidence(docs: List[str], max_chars: int = 7500) -> str:
     """
     Budgets and deduplicates evidence excerpts to strictly guarantee that prompt tokens
@@ -68,45 +101,127 @@ def budget_and_deduplicate_evidence(docs: List[str], max_chars: int = 7500) -> s
 
     selected = []
     current_len = 0
-    seen_prefixes = set()
+    seen_signatures = set()
+    truncated_for_budget = False
+    unique_count = 0
 
     for doc in docs:
         doc_clean = doc.strip()
         if not doc_clean:
             continue
 
-        # Deduplicate using normalized prefix signature
-        prefix = doc_clean[:90].lower()
-        if prefix in seen_prefixes:
+        # Deduplicate using FULL header line + normalized body prefix (ignoring truncation ellipsis/length
+        # so a full chunk from retrieve_node and its 650-char truncated twin deduplicate cleanly, while
+        # distinct pages/files sharing long boilerplate prefixes never collide).
+        if "\nContent:" in doc_clean:
+            header_part, body_part = doc_clean.split("\nContent:", 1)
+            body_norm = re.sub(r"\.\.\.$", "", body_part.strip()).strip()[:200].lower()
+            signature = (header_part.strip().lower(), body_norm)
+        else:
+            body_norm = re.sub(r"\.\.\.$", "", doc_clean).strip()[:200].lower()
+            signature = ("", body_norm)
+
+        if signature in seen_signatures:
             continue
-        seen_prefixes.add(prefix)
+        seen_signatures.add(signature)
+        unique_count += 1
 
         doc_len = len(doc_clean)
         if current_len + doc_len > max_chars:
             remaining_budget = max_chars - current_len
             if remaining_budget > 250:
                 selected.append(doc_clean[:remaining_budget] + "\n...(excerpt truncated for token budget)")
-            break
-
-        selected.append(doc_clean)
-        current_len += doc_len
+                current_len = max_chars
+                truncated_for_budget = True
+            else:
+                truncated_for_budget = True
+                # Continue scanning so a smaller high-value doc can still fit
+                continue
+        else:
+            selected.append(doc_clean)
+            current_len += doc_len
 
     result = "\n\n".join(selected)
-    if len(selected) < len(docs):
-        result += f"\n\n[Context Budget: Packed top {len(selected)} prioritized excerpts from {len(docs)} total gathered sources to stay within API rate limit budget]"
+    if truncated_for_budget and len(selected) < unique_count:
+        result += f"\n\n[Context Budget: Packed top {len(selected)} prioritized excerpts from {unique_count} unique sources to stay within API rate limit budget]"
     return result
+
+
+def _extract_response_text(response) -> str:
+    content = getattr(response, "content", response)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return str(content or "")
+
+
+def _parse_first_valid_json_object(text: str) -> dict | None:
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            return None
+        depth = 0
+        in_string = False
+        escape = False
+        end = -1
+        for pos in range(start, len(text)):
+            ch = text[pos]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos
+                    break
+        if end == -1:
+            return None
+        try:
+            obj = json.loads(text[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = start + 1
+
 
 def parse_llm_json(response) -> dict:
     """Helper to parse JSON from LLMs that may include <think>...</think> reasoning tags or markdown blocks."""
-    text = getattr(response, "content", str(response))
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL).strip()
-    match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL)
-    if match:
-        raw_json = match.group(1).strip()
-    else:
-        match = re.search(r'(\{.*?\})', text, re.DOTALL)
-        raw_json = match.group(1).strip() if match else text
-    return json.loads(raw_json)
+    text = _extract_response_text(response)
+    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL | re.IGNORECASE).strip()
+
+    # Prefer ```json ... ``` blocks first, then any other fenced block, then raw prose scan
+    for fence_pattern in (
+        r'```json\s*([\s\S]*?)\s*```',
+        r'```[a-zA-Z0-9_-]*\s*([\s\S]*?)\s*```',
+    ):
+        for match in re.finditer(fence_pattern, text, re.IGNORECASE):
+            parsed = _parse_first_valid_json_object(match.group(1).strip())
+            if parsed is not None:
+                return parsed
+
+    parsed = _parse_first_valid_json_object(text)
+    if parsed is not None:
+        return parsed
+    return json.loads(text)
 
 async def router_node(state: AgentState):
     """
@@ -116,34 +231,42 @@ async def router_node(state: AgentState):
         state (AgentState): The current state of the agent, containing the user's question.
 
     Returns:
-        dict: A dictionary containing the 'generation' key with the predicted tool category 
+        dict: A dictionary containing the 'generation' key with the predicted tool category
               (e.g., 'deep_research', 'summarize', 'compare', 'extract', 'insight', or 'qa').
     """
+    forced_mode = state.get("forced_mode")
+    if forced_mode in {"summarize", "compare", "extract", "insight", "qa", "deep_research"}:
+        print(f"Routing: {forced_mode} (forced_mode)")
+        res = {"generation": forced_mode}
+        if forced_mode == "deep_research":
+            res["is_deep_research"] = True
+        return res
+
     if state.get("is_deep_research", False):
         print("Routing: Deep Research (explicitly enabled via state)")
         return {"generation": "deep_research"}
 
     raw_question = state["question"]
     q_lower = raw_question.lower().strip()
-    
-    # 1. Zero-latency instant heuristic matching (0ms)
-    if any(w in q_lower for w in ["deep research", "deep dive", "investigate in depth", "comprehensive analysis", "multi-hop", "thorough investigation", "autonomous research"]):
-        print("Routing (instant heuristic): deep_research")
+
+    # 1. Zero-latency instant heuristic matching (0ms) using word boundaries
+    if re.search(r"\b(?:deep research|deep dive|investigate in depth|comprehensive analysis|multi-hop|thorough investigation|autonomous research)\b", q_lower):
+        logger.debug("Routing (instant heuristic): deep_research")
         return {"generation": "deep_research", "is_deep_research": True}
-    if any(w in q_lower for w in ["compare", "versus", " vs ", "difference between", "contrasting", "comparison"]):
-        print(f"Routing (instant heuristic): compare")
+    if re.search(r"\b(?:compare|versus|vs|difference between|contrasting|comparison)\b", q_lower):
+        logger.debug("Routing (instant heuristic): compare")
         return {"generation": "compare"}
-    if any(w in q_lower for w in ["summarize", "summary", "tl;dr", "tldr", "overview", "briefly explain", "synopsis"]):
-        print(f"Routing (instant heuristic): summarize")
+    if re.search(r"\b(?:summarize|summary|tl;dr|tldr|overview|briefly explain|synopsis)\b", q_lower):
+        logger.debug("Routing (instant heuristic): summarize")
         return {"generation": "summarize"}
-    if any(w in q_lower for w in ["extract", "pull out", "give me numbers", "exact data", "list all", "key metrics"]):
-        print(f"Routing (instant heuristic): extract")
+    if re.search(r"\b(?:extract|pull out|give me numbers|exact data|list all|key metrics)\b", q_lower):
+        logger.debug("Routing (instant heuristic): extract")
         return {"generation": "extract"}
-    if any(w in q_lower for w in ["insight", "analyze", "analysis", "recommend", "correct", "evaluate", "what does this mean", "strategy", "opinion", "is my approach"]):
-        print(f"Routing (instant heuristic): insight")
+    if re.search(r"\b(?:insight|insights|recommend|recommendations|evaluate|what does this mean|strategy|is my approach)\b", q_lower):
+        logger.debug("Routing (instant heuristic): insight")
         return {"generation": "insight"}
 
-    print(f"Routing via LLM: {raw_question}")
+    logger.debug("Routing via LLM: %s", raw_question[:200])
     llm = get_llm(streaming=False)
 
     prompt = PromptTemplate.from_template(
@@ -169,7 +292,7 @@ Query: {question}
         decision = parse_llm_json(response)
         category = decision.get("category", "qa")
         print(f"Routed to: {category}")
-    except Exception as e:
+    except Exception:
         category = "qa"
         print(f"Routing fallback: {category}")
 
@@ -178,6 +301,26 @@ Query: {question}
         res["is_deep_research"] = True
     return res
 
+
+
+def _derive_storage_url(source_path: str, filename: str, metadata: dict | None = None) -> str:
+    """Return a workspace-scoped /storage/... URL when derivable, else /storage/{filename}."""
+    if metadata:
+        frame_url = metadata.get("frame_url")
+        if isinstance(frame_url, str) and frame_url.startswith("/storage/"):
+            return frame_url
+    if source_path and os.path.isabs(source_path):
+        try:
+            real_storage = os.path.realpath(settings.STORAGE_DIR)
+            real_source = os.path.realpath(source_path)
+            if os.path.commonpath([real_storage, real_source]) == real_storage and real_source != real_storage:
+                rel_path = os.path.relpath(real_source, real_storage)
+                parts = [quote(part) for part in rel_path.split(os.sep) if part and part != "."]
+                if len(parts) >= 2 and parts[0] in ("uploads", "extracted_frames"):
+                    return "/storage/" + "/".join(parts)
+        except ValueError:
+            pass
+    return f"/storage/{quote(filename)}"
 
 
 async def retrieve_node(state: AgentState):
@@ -191,32 +334,35 @@ async def retrieve_node(state: AgentState):
         dict: A dictionary with the 'documents' key containing formatted visual/text/audio context.
     """
     retriever = get_retriever(
-        conversation_id=state.get("conversation_id"), 
+        conversation_id=state.get("conversation_id"),
         workspace_id=state.get("workspace_id")
     )
     docs = await retriever.ainvoke(state["question"])
     formatted_docs = []
-    
+
     for d in docs:
         source_path = d.metadata.get("source", "Unknown Document")
         filename = source_path.split("/")[-1] if "/" in source_path else source_path
         media_type = d.metadata.get("media_type", "text")
-        
+
         # Multimodal formatting for LLM prompt context injection
         if media_type == "image":
-            entry = f"Source: {filename} (Image File, available at URL: /storage/{filename})\nContent: {d.page_content}"
+            image_url = _derive_storage_url(source_path, filename, d.metadata)
+            entry = f"Source: {filename} (Image File, Frame Image URL: {image_url})\nContent: {d.page_content}"
         elif media_type == "audio":
             t = d.metadata.get("timestamp", "00:00")
-            entry = f"Source: {filename} (Audio Segment at {t})\nContent: {d.page_content}"
+            media_url = _derive_storage_url(source_path, filename)
+            entry = f"Source: {filename} (Audio Segment at {t}, Media URL: {media_url})\nContent: {d.page_content}"
         elif media_type == "video":
             t = d.metadata.get("timestamp", "00:00")
+            media_url = _derive_storage_url(source_path, filename)
             frame_url = d.metadata.get("frame_url", "")
-            frame_suffix = f" with Keyframe URL: {frame_url}" if frame_url else ""
-            entry = f"Source: {filename} (Video Segment at {t}{frame_suffix})\nContent: {d.page_content}"
+            frame_suffix = f" with Frame Image URL: {frame_url}" if frame_url else ""
+            entry = f"Source: {filename} (Video Segment at {t}, Media URL: {media_url}{frame_suffix})\nContent: {d.page_content}"
         else:
             page_num = d.metadata.get("page", "?")
             entry = f"Source: {filename} (Page {page_num})\nContent: {d.page_content}"
-            
+
         formatted_docs.append(entry)
 
     return {"documents": formatted_docs}
@@ -233,27 +379,20 @@ async def run_tool(state: AgentState, chain, name: str):
     Returns:
         dict: The updated state dictionary containing the generated 'generation'.
     """
-    print(f"Executing Tool: {name}")
+    logger.info("Executing Tool: %s", name)
     docs = state.get("documents", [])
-    context = "\n\n".join(docs) if docs else "No relevant context found in documents."
+    context = budget_and_deduplicate_evidence(docs, max_chars=7500)
     question = state.get("question", "")
-    
-    # Format chat history
-    messages = state.get("messages", [])
-    chat_history_str = ""
-    for msg in messages:
-        role = "User" if msg.type == "human" else "AI"
-        chat_history_str += f"{role}: {msg.content}\n"
-    
-    if not chat_history_str:
-        chat_history_str = "No previous chat history."
+
+    # Format bounded chat history
+    chat_history_str = _format_bounded_chat_history(state.get("messages", []), max_messages=8, max_chars=2400)
 
     try:
         result = await chain.ainvoke({"context": context, "question": question, "chat_history": chat_history_str})
         return {"generation": result}
-    except Exception as e:
-        print(f"Error in {name}: {e}")
-        return {"generation": f"Error generating response: {e}"}
+    except Exception:
+        logger.exception("Error in tool '%s'", name)
+        return {"generation": "Error generating response. Please try again."}
 
 async def summarize_node(state: AgentState):
     """
@@ -319,25 +458,35 @@ async def evaluate_context_node(state: AgentState):
     """
     Evaluates if the retrieved documents contain sufficient context to answer the question.
     """
-    if state.get("is_deep_research", False):
-        print("Deep Research active: skipping preliminary web fallback to enter iterative investigation loop.")
+    forced_mode = state.get("forced_mode")
+    question = state.get("question", "").lower()
+    if (
+        state.get("is_deep_research", False)
+        or forced_mode == "deep_research"
+        or re.search(
+            r"\b(?:deep research|deep dive|investigate in depth|comprehensive analysis|multi-hop|thorough investigation|autonomous research)\b",
+            question,
+        )
+    ):
+        logger.info("Deep Research active: skipping preliminary web fallback to enter iterative investigation loop.")
         return {"needs_search": False}
 
     docs = state.get("documents", [])
     if not docs:
-        print("No documents retrieved from local database. Web search is required.")
+        logger.info("No documents retrieved from local database. Web search is required.")
         return {"needs_search": True}
 
-    question = state.get("question", "").lower()
-    
-    # If the user explicitly asks for web search or online info
-    if any(k in question for k in ["search web", "google this", "online", "latest news", "internet search"]):
-        print("Web search explicitly requested by user.")
+    # Explicit web search only when requested via clear phrases (word-boundary, not forced local-doc mode)
+    if forced_mode in {"summarize", "compare", "extract", "insight", "qa"}:
+        return {"needs_search": False}
+
+    if re.search(r"\b(?:search (?:the )?web|google this|look up online|latest news|internet search)\b", question):
+        logger.info("Web search explicitly requested by user.")
         return {"needs_search": True}
 
     # If local documents are found and user refers to their files or general query, skip slow web search
     if len(docs) > 0:
-        print(f"Local context found ({len(docs)} chunks). Using local documents without external search latency.")
+        logger.info("Local context found (%d chunks). Using local documents without external search latency.", len(docs))
         return {"needs_search": False}
 
     return {"needs_search": False}
@@ -351,20 +500,23 @@ async def web_search_node(state: AgentState):
     if not tavily_key:
         print("TAVILY_API_KEY not found in environment. Skipping web search.")
         return {}
-        
+
     print(f"Executing Web Search for: {question}")
     try:
-        client = TavilyClient(api_key=tavily_key)
-        response = client.search(query=question, max_results=5)
+        def _search():
+            client = TavilyClient(api_key=tavily_key)
+            return client.search(query=question, max_results=5)
+
+        response = await asyncio.to_thread(_search)
         results = response.get("results", [])
-        
+
         web_docs = []
         for r in results:
             title = r.get("title", "Web Page")
             url = r.get("url", "")
             content = r.get("content", "")
             web_docs.append(f"Source URL: {url} (Title: {title})\nContent: {content}")
-            
+
         current_docs = list(state.get("documents", []))
         current_docs.extend(web_docs)
         print(f"Web search completed. Added {len(web_docs)} external search chunks.")
@@ -479,15 +631,18 @@ async def parallel_investigator_node(state: AgentState):
                     content_text = content_text[:650] + "..."
 
                 if media_type == "image":
-                    entry = f"Source: {fn} (Image File, URL: /storage/{fn})\nContent: {content_text}"
+                    image_url = _derive_storage_url(src, fn, d.metadata)
+                    entry = f"Source: {fn} (Image File, Frame Image URL: {image_url})\nContent: {content_text}"
                 elif media_type == "video":
                     t = d.metadata.get("timestamp", "00:00")
+                    media_url = _derive_storage_url(src, fn)
                     frame_url = d.metadata.get("frame_url", "")
                     suffix = f" with Frame Image URL: {frame_url}" if frame_url else ""
-                    entry = f"Source: {fn} (Video Segment at {t}{suffix})\nContent: {content_text}"
+                    entry = f"Source: {fn} (Video Segment at {t}, Media URL: {media_url}{suffix})\nContent: {content_text}"
                 elif media_type == "audio":
                     t = d.metadata.get("timestamp", "00:00")
-                    entry = f"Source: {fn} (Audio Segment at {t})\nContent: {content_text}"
+                    media_url = _derive_storage_url(src, fn)
+                    entry = f"Source: {fn} (Audio Segment at {t}, Media URL: {media_url})\nContent: {content_text}"
                 else:
                     p = d.metadata.get("page", "?")
                     entry = f"Source: {fn} (Page {p})\nContent: {content_text}"
@@ -521,7 +676,7 @@ async def parallel_investigator_node(state: AgentState):
                 seen_content.add(doc)
                 current_docs.append(doc)
                 new_chunks_count += 1
-        
+
         collected_evidence.append({
             "sub_question": q_text,
             "local_sources_count": len(loc_docs),
@@ -596,23 +751,33 @@ Respond with valid JSON ONLY:
 """
     )
 
-    context_snippet = "\n---\n".join(documents[:6]) if documents else "No evidence collected yet."
+    # Pack newest gathered evidence first so front-truncation never discards Hop 1+ findings
+    prioritized_docs = (list(reversed(documents[-6:])) + documents[:2]) if len(documents) > 8 else list(reversed(documents))
+    context_snippet = "\n---\n".join(prioritized_docs) if prioritized_docs else "No evidence collected yet."
     if len(context_snippet) > 4000:
         context_snippet = context_snippet[:4000] + "\n...(truncated for evaluation)"
 
     chain = prompt | llm
     is_complete = True
-    follow_up_queries = []
-    gaps = []
+    follow_up_queries: list[str] = []
+    gaps: list[str] = []
 
     try:
         resp = await chain.ainvoke({"question": question, "context_snippet": context_snippet})
         parsed = parse_llm_json(resp)
-        is_complete = parsed.get("is_complete", True)
-        follow_up_queries = parsed.get("follow_up_queries", [])
-        gaps = parsed.get("gaps", [])
+        is_complete = bool(parsed.get("is_complete", True))
+        raw_queries = parsed.get("follow_up_queries", [])
+        if isinstance(raw_queries, list):
+            follow_up_queries = [str(q).strip() for q in raw_queries if str(q).strip()][:2]
+        elif isinstance(raw_queries, str) and raw_queries.strip():
+            follow_up_queries = [raw_queries.strip()]
+        raw_gaps = parsed.get("gaps", [])
+        if isinstance(raw_gaps, list):
+            gaps = [str(g).strip() for g in raw_gaps if str(g).strip()][:3]
+        elif isinstance(raw_gaps, str) and raw_gaps.strip():
+            gaps = [raw_gaps.strip()]
     except Exception as e:
-        print(f"Gap analyzer reflection note: {e}")
+        logger.warning("Gap analyzer reflection note: %s", e)
         is_complete = True
 
     if is_complete or not follow_up_queries:
@@ -633,7 +798,7 @@ Respond with valid JSON ONLY:
         )
         return {
             "generation": "continue_research",
-            "sub_questions": [str(q).strip() for q in follow_up_queries[:2]],
+            "sub_questions": follow_up_queries,
             "identified_gaps": gaps,
             "research_hop": hop + 1
         }
@@ -658,13 +823,7 @@ async def deep_synthesizer_node(state: AgentState):
     sub_questions = state.get("sub_questions", [])
     sub_qs_str = "\n".join(f"- {q}" for q in sub_questions) if sub_questions else "Direct query investigation."
 
-    messages = state.get("messages", [])
-    chat_history_str = ""
-    for msg in messages:
-        role = "User" if msg.type == "human" else "AI"
-        chat_history_str += f"{role}: {msg.content}\n"
-    if not chat_history_str:
-        chat_history_str = "No previous chat history."
+    chat_history_str = _format_bounded_chat_history(state.get("messages", []), max_messages=8, max_chars=2400)
 
     try:
         result = await deep_research_chain.ainvoke({
@@ -673,7 +832,7 @@ async def deep_synthesizer_node(state: AgentState):
             "sub_questions": sub_qs_str,
             "chat_history": chat_history_str
         })
-        
+
         await safe_dispatch_step(
             "synthesize",
             "Research Briefing Complete",
@@ -685,7 +844,7 @@ async def deep_synthesizer_node(state: AgentState):
         err_str = str(e)
         # Resilient TPM / 413 fallback
         if any(k in err_str.lower() for k in ["413", "rate_limit", "tpm", "tokens", "too large"]):
-            print(f"TPM limit encountered ({err_str}). Retrying with compacted context and higher capacity tier...")
+            logger.warning("TPM limit encountered (%s). Retrying with compacted context and history...", err_str)
             try:
                 await safe_dispatch_step(
                     "synthesize",
@@ -694,7 +853,8 @@ async def deep_synthesizer_node(state: AgentState):
                     "active"
                 )
                 compact_context = budget_and_deduplicate_evidence(docs, max_chars=4000)
-                fallback_llm = get_llm(streaming=True, max_tokens=1500, model="openai/gpt-oss-20b")
+                compact_history = _format_bounded_chat_history(state.get("messages", []), max_messages=4, max_chars=800)
+                fallback_llm = get_llm(streaming=False, max_tokens=1500, model=settings.FALLBACK_LLM_MODEL)
                 from langchain_core.output_parsers import StrOutputParser
                 from backend.agent.tools import deep_research_prompt
                 fallback_chain = deep_research_prompt | fallback_llm | StrOutputParser()
@@ -702,7 +862,7 @@ async def deep_synthesizer_node(state: AgentState):
                     "context": compact_context,
                     "question": question,
                     "sub_questions": sub_qs_str,
-                    "chat_history": chat_history_str
+                    "chat_history": compact_history
                 })
                 await safe_dispatch_step(
                     "synthesize",
@@ -712,15 +872,15 @@ async def deep_synthesizer_node(state: AgentState):
                 )
                 return {"generation": result}
             except Exception as fb_err:
-                print(f"Fallback synthesis error: {fb_err}")
+                logger.exception("Fallback synthesis error")
                 e = fb_err
 
-        print(f"Error in deep_synthesizer_node: {e}")
-        err_msg = f"Error generating deep research report: {e}"
+        logger.exception("Error in deep_synthesizer_node", exc_info=e)
+        err_msg = "Error generating deep research report. Please try again."
         await safe_dispatch_step(
             "synthesize",
             "Synthesis Error",
-            str(e),
+            "Report synthesis failed. Please try again.",
             "completed"
         )
         return {"generation": err_msg}
