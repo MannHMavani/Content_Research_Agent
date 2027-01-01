@@ -357,7 +357,7 @@ sequenceDiagram
 
 ```bash
 # 1. Clone and activate virtual environment
-git clone https://github.com/mannmavani1/Content_Research_Agent.git
+git clone https://github.com/MannHMavani/Content_Research_Agent.git
 cd Content_Research_Agent
 python -m venv .venv && source .venv/bin/activate
 
