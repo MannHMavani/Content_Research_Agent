@@ -130,7 +130,7 @@ Content_Research_Agent/
 
 ### 1. Clone & Create Virtual Environment
 ```bash
-git clone https://github.com/mannmavani1/Content_Research_Agent.git
+git clone https://github.com/MannHMavani/Content_Research_Agent.git
 cd Content_Research_Agent
 python -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
